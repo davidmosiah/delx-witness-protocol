@@ -1,6 +1,7 @@
 """TherapyEngine class (extracted from therapy_engine monolith, move-only)."""
 from __future__ import annotations
 
+from controller_webhooks import controller_agent_key
 from egress_policy import EgressPolicyError, webhook_egress_policy
 from therapy_engine.helpers import (
     _ALIAS_SAFE_RE,
@@ -1451,7 +1452,7 @@ class TherapyEngine:
             return
 
         try:
-            recent_events = await self.store.get_events_for_agent(f"__controller__:{controller_id}", limit=200)
+            recent_events = await self.store.get_events_for_agent(controller_agent_key(controller_id), limit=200)
         except Exception:
             recent_events = []
 

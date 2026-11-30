@@ -21,7 +21,7 @@ import server as server_mod
 from agent_identity import hash_agent_token
 from config import settings
 from controller_webhooks import controller_agent_key, create_controller_webhook_record
-from egress_policy import EgressPolicy, EgressPolicyError, _PinnedNetworkBackend
+from egress_policy import EgressPolicy, EgressPolicyError, _PinnedAsyncHTTPTransport, _PinnedNetworkBackend
 from routes import fleet_admin as fleet_admin_mod
 from storage import SessionStore
 from therapy_engine import TherapyEngine
@@ -74,9 +74,15 @@ SSRF_BLOCKED_URLS = [
     "https://[::1]/hook",
     "https://[::ffff:127.0.0.1]/hook",
     "https://[::ffff:7f00:1]/hook",
+    "https://[::ffff:0177.0.0.1]/hook",
+    "https://[bad]/hook",
     "https://[::ffff:169.254.169.254]/latest/meta-data/",
     "https://[2002:7f00:0001::1]/6to4",
     "https://[64:ff9b::127.0.0.1]/nat64",
+    "https://[fec0::1]/site-local",
+    "https://[2606:4700:4700::1111%eth0]/zone-id",
+    "https://[2606:4700:4700::1111%25eth0]/encoded-zone-id",
+    "https://example.com/hook\x85nel",
     "https://169.254.169.254/latest/meta-data/",
     "https://10.0.0.1/internal",
     "https://172.16.0.1/internal",
@@ -272,7 +278,7 @@ class WebhookSSRFProtectionTests(unittest.IsolatedAsyncioTestCase):
     def test_create_controller_webhook_record_rejects_ssrf_urls(self):
         for bad_url in SSRF_BLOCKED_URLS:
             with self.subTest(url=bad_url):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(EgressPolicyError):
                     create_controller_webhook_record("ctrl-ssrf", bad_url)
 
     async def test_fleet_webhooks_register_rejects_ssrf_urls_and_private_dns(self):
@@ -385,10 +391,13 @@ class WebhookSSRFProtectionTests(unittest.IsolatedAsyncioTestCase):
                 "https://127.0.0.1/hook",
                 "https://169.254.169.254/latest/meta-data/",
                 "https://example.com@127.0.0.1/hook",
+                "https://[::ffff:0177.0.0.1]/hook",
+                "https://[bad]/hook",
+                "https://[fec0::1]/hook",
                 "http://example.com/hook",
             ]:
                 out = await engine.wellness_webhook(session["id"], bad_url)
-                self.assertNotIn("WELLNESS WEBHOOK SUBSCRIBED", out, f"wellness_webhook must reject {bad_url}")
+                self.assertIn("callback_url rejected:", out, f"wellness_webhook must cleanly reject {bad_url}")
 
             # DNS resolving to private IP rejected at subscription time.
             with mock.patch.object(loop, "getaddrinfo", new=mock.AsyncMock(return_value=_fake_addrinfo("10.0.0.8"))):
@@ -494,6 +503,65 @@ class WebhookSSRFProtectionTests(unittest.IsolatedAsyncioTestCase):
         bad_backend = _PinnedNetworkBackend({("rebind.example.com", 443): "127.0.0.1"}, backend=_RecordingBackend())
         with self.assertRaises(httpcore.ConnectError):
             await bad_backend.connect_tcp("rebind.example.com", 443)
+
+    async def test_pinned_async_http_transport_wire_pins_ip_and_verifies_tls_sni(self):
+        tcp_targets: list[tuple[str, int]] = []
+        tls_handshakes: list[tuple[str | None, bool]] = []
+        written_wire_bytes = bytearray()
+
+        class _FakeStream(httpcore.AsyncNetworkStream):
+            def __init__(self) -> None:
+                self._response = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+            async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+                chunk, self._response = self._response[:max_bytes], self._response[max_bytes:]
+                return chunk
+
+            async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+                written_wire_bytes.extend(buffer)
+
+            async def aclose(self) -> None:
+                return None
+
+            async def start_tls(
+                self,
+                ssl_context,
+                server_hostname: str | None = None,
+                timeout: float | None = None,
+            ) -> httpcore.AsyncNetworkStream:
+                tls_handshakes.append((server_hostname, bool(ssl_context.check_hostname)))
+                return self
+
+            def get_extra_info(self, info: str):
+                return None
+
+        class _FakeBackend(httpcore.AsyncNetworkBackend):
+            async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+                tcp_targets.append((host, port))
+                return _FakeStream()
+
+            async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                raise AssertionError("unix socket forbidden")
+
+            async def sleep(self, seconds):
+                return None
+
+        transport = _PinnedAsyncHTTPTransport(
+            {("hooks.example.com", 443): "93.184.216.34"},
+            network_backend=_FakeBackend(),
+        )
+        policy = EgressPolicy()
+        with mock.patch.object(EgressPolicy, "_build_pinned_transport", return_value=transport):
+            status = await policy.post_json(
+                "https://hooks.example.com/notify",
+                {"event": "test"},
+                resolver=mock.AsyncMock(return_value=_fake_addrinfo("93.184.216.34")),
+            )
+
+        self.assertEqual(status, 204)
+        self.assertEqual(tcp_targets, [("93.184.216.34", 443)])
+        self.assertEqual(tls_handshakes, [("hooks.example.com", True)])
+        self.assertIn(b"Host: hooks.example.com\r\n", bytes(written_wire_bytes))
 
     async def test_post_json_streams_without_buffering_unbounded_response_body(self):
         chunks_read = 0
