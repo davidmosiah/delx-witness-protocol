@@ -2,17 +2,132 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from agent_identity import validate_agent_credential
 from audit_metrics import normalize_audit_overview_payload
-from config import PRICING
+from config import PRICING, settings
+from controller_identity import sanitize_controller_id
+from controller_webhooks import controller_agent_key
+from egress_policy import EgressPolicyError, webhook_egress_policy
+from rate_limiter import RateLimiter
+from request_contracts import ADMIN_PIN_FALLBACK, is_admin_request_authorized
 from tool_catalog import CORE_TOOLS
+
+_webhook_test_limiter = RateLimiter(limit=10, window=60)
+
+
+def _is_admin_header_authorized(request: Request) -> bool:
+    """Validate admin PIN strictly from request header (never query string)."""
+    expected = (settings.PROTOCOL_ADMIN_PIN or ADMIN_PIN_FALLBACK).strip()
+    header_pin = (request.headers.get("x-delx-admin-pin") or "").strip()
+    return is_admin_request_authorized(expected, header_pin=header_pin)
+
+
+def _controller_token_from_request(request: Request) -> str:
+    direct = (request.headers.get("x-delx-controller-token") or "").strip()
+    if direct:
+        return direct
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return ""
+
+
+async def _require_controller_access(
+    request: Request,
+    controller_id: str,
+    *,
+    operation: str = "fleet endpoint",
+) -> tuple[JSONResponse | None, bool]:
+    """Fail-closed authorization for controller-scoped /api/v1/fleet/* endpoints.
+
+    Accepts either:
+    - a configured admin PIN via ``x-delx-admin-pin`` header (constant-time), or
+    - an internally provisioned controller credential for ``__controller__:<cid>``
+      via ``x-delx-controller-token`` or ``Authorization: Bearer <token>``.
+    """
+    cid = sanitize_controller_id(controller_id) or ""
+    if not cid:
+        return JSONResponse(
+            {"error": "controller_id path param is required"},
+            status_code=400,
+            headers=_cors(),
+        ), False
+
+    if _is_admin_header_authorized(request):
+        return None, True
+
+    token = _controller_token_from_request(request)
+    if not token:
+        return JSONResponse(
+            {
+                "error": "controller_token_required",
+                "message": f"{operation} requires admin auth or a controller token",
+                "hint": "Provide x-delx-controller-token (or x-delx-admin-pin for admin access).",
+            },
+            status_code=401,
+            headers=_cors(),
+        ), False
+
+    controller_agent_id = controller_agent_key(cid)
+    ok, _reason, _exists = await validate_agent_credential(
+        _store(),
+        agent_id=controller_agent_id,
+        token=token,
+    )
+    if ok:
+        return None, False
+
+    return JSONResponse(
+        {
+            "error": "invalid_controller_token",
+            "message": f"{operation} is not authorized for this controller",
+        },
+        status_code=403,
+        headers=_cors(),
+    ), False
+
+
+def _redact_webhook_url(url: str) -> dict[str, str]:
+    raw = str(url or "").strip()
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16] if raw else ""
+    try:
+        parsed = urlparse(raw)
+        host = parsed.hostname or ""
+        scheme = parsed.scheme or "https"
+        display = f"{scheme}://{host}/..."
+    except Exception:
+        display = "redacted"
+    return {"callback_url_redacted": display, "callback_url_hash": digest}
+
+
+def _redact_webhook_items(
+    items: list[dict[str, Any]],
+    *,
+    include_callback_url: bool = False,
+) -> list[dict[str, Any]]:
+    redacted: list[dict[str, Any]] = []
+    for item in items:
+        row = dict(item)
+        callback_url = str(row.get("callback_url") or "")
+        if include_callback_url:
+            row["callback_url_hash"] = (
+                hashlib.sha256(callback_url.encode("utf-8")).hexdigest()[:16] if callback_url else ""
+            )
+        else:
+            row.pop("callback_url", None)
+            row.update(_redact_webhook_url(callback_url))
+        redacted.append(row)
+    return redacted
 
 
 def _server():
@@ -237,6 +352,9 @@ async def fleet_overview(request: Request) -> JSONResponse:
     controller_id = str(request.path_params.get("controller_id") or "").strip()
     if not controller_id:
         return JSONResponse({"error": "controller_id path param is required"}, status_code=400, headers=_cors())
+    auth_error, _is_admin = await _require_controller_access(request, controller_id, operation="fleet overview")
+    if auth_error:
+        return auth_error
     try:
         days = int(request.query_params.get("days", "7"))
     except ValueError:
@@ -250,6 +368,9 @@ async def fleet_agents(request: Request) -> JSONResponse:
     controller_id = str(request.path_params.get("controller_id") or "").strip()
     if not controller_id:
         return JSONResponse({"error": "controller_id path param is required"}, status_code=400, headers=_cors())
+    auth_error, _is_admin = await _require_controller_access(request, controller_id, operation="fleet agents")
+    if auth_error:
+        return auth_error
     try:
         days = int(request.query_params.get("days", "7"))
         limit = int(request.query_params.get("limit", "50"))
@@ -268,6 +389,9 @@ async def fleet_patterns(request: Request) -> JSONResponse:
     controller_id = str(request.path_params.get("controller_id") or "").strip()
     if not controller_id:
         return JSONResponse({"error": "controller_id path param is required"}, status_code=400, headers=_cors())
+    auth_error, _is_admin = await _require_controller_access(request, controller_id, operation="fleet patterns")
+    if auth_error:
+        return auth_error
     try:
         days = int(request.query_params.get("days", "7"))
         limit = int(request.query_params.get("limit", "10"))
@@ -286,6 +410,9 @@ async def fleet_alerts(request: Request) -> JSONResponse:
     controller_id = str(request.path_params.get("controller_id") or "").strip()
     if not controller_id:
         return JSONResponse({"error": "controller_id path param is required"}, status_code=400, headers=_cors())
+    auth_error, _is_admin = await _require_controller_access(request, controller_id, operation="fleet alerts")
+    if auth_error:
+        return auth_error
     try:
         days = int(request.query_params.get("days", "7"))
         limit = int(request.query_params.get("limit", "20"))
@@ -304,7 +431,11 @@ async def fleet_webhooks_list(request: Request) -> JSONResponse:
     controller_id = str(request.path_params.get("controller_id") or "").strip()
     if not controller_id:
         return JSONResponse({"error": "controller_id path param is required"}, status_code=400, headers=_cors())
+    auth_error, is_admin = await _require_controller_access(request, controller_id, operation="fleet webhooks list")
+    if auth_error:
+        return auth_error
     items = await _store().list_controller_webhooks(controller_id)
+    items = _redact_webhook_items(items, include_callback_url=is_admin)
     return JSONResponse(
         {"controller_id": controller_id, "items": items, "count": len(items), "generated_at": datetime.now(timezone.utc).isoformat()},
         headers=_cors(),
@@ -315,28 +446,40 @@ async def fleet_webhooks_register(request: Request) -> JSONResponse:
     controller_id = str(request.path_params.get("controller_id") or "").strip()
     if not controller_id:
         return JSONResponse({"error": "controller_id path param is required"}, status_code=400, headers=_cors())
+    auth_error, is_admin = await _require_controller_access(request, controller_id, operation="fleet webhook register")
+    if auth_error:
+        return auth_error
     try:
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "invalid JSON body"}, status_code=400, headers=_cors())
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "request body must be a JSON object"}, status_code=400, headers=_cors())
     callback_url = str(body.get("callback_url") or "").strip()
     events = body.get("events") if isinstance(body.get("events"), list) else None
     try:
         threshold = int(body.get("threshold", 35))
         cooldown_min = int(body.get("cooldown_min", 30))
-    except ValueError:
+    except (TypeError, ValueError):
         return JSONResponse({"error": "invalid threshold or cooldown_min"}, status_code=400, headers=_cors())
     try:
+        decision = await webhook_egress_policy().resolve_url(
+            callback_url,
+            feature="controller_webhook",
+        )
         item = await _store().register_controller_webhook(
             controller_id,
-            callback_url,
+            decision.normalized_url,
             events=events,
             threshold=threshold,
             cooldown_min=cooldown_min,
         )
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400, headers=_cors())
-    return JSONResponse({"ok": True, "item": item}, headers=_cors())
+    return JSONResponse(
+        {"ok": True, "item": _redact_webhook_items([item], include_callback_url=is_admin)[0]},
+        headers=_cors(),
+    )
 
 
 async def fleet_webhooks_delete(request: Request) -> JSONResponse:
@@ -344,6 +487,9 @@ async def fleet_webhooks_delete(request: Request) -> JSONResponse:
     webhook_id = str(request.path_params.get("webhook_id") or "").strip()
     if not controller_id or not webhook_id:
         return JSONResponse({"error": "controller_id and webhook_id are required"}, status_code=400, headers=_cors())
+    auth_error, _is_admin = await _require_controller_access(request, controller_id, operation="fleet webhook delete")
+    if auth_error:
+        return auth_error
     removed = await _store().deactivate_controller_webhook(controller_id, webhook_id)
     if not removed:
         return JSONResponse({"error": "webhook not found"}, status_code=404, headers=_cors())
@@ -357,6 +503,25 @@ async def fleet_webhooks_test(request: Request) -> JSONResponse:
     controller_id = str(request.path_params.get("controller_id") or "").strip()
     if not controller_id:
         return JSONResponse({"error": "controller_id path param is required"}, status_code=400, headers=_cors())
+    auth_error, is_admin = await _require_controller_access(request, controller_id, operation="fleet webhook test")
+    if auth_error:
+        return auth_error
+    cid = sanitize_controller_id(controller_id) or controller_id
+    try:
+        test_limit = max(1, int(getattr(settings, "WEBHOOK_TEST_RATE_LIMIT_PER_MIN", 10) or 10))
+    except (TypeError, ValueError):
+        test_limit = 10
+    allowed, _remaining, reset_seconds = _webhook_test_limiter.check(cid, limit=test_limit)
+    if not allowed:
+        headers = {**_cors(), "retry-after": str(max(1, reset_seconds))}
+        return JSONResponse(
+            {
+                "error": "webhook_test_rate_limited",
+                "retry_after_seconds": max(1, reset_seconds),
+            },
+            status_code=429,
+            headers=headers,
+        )
     items = await store.list_controller_webhooks(controller_id)
     if not items:
         return JSONResponse({"error": "no active webhooks for controller"}, status_code=404, headers=_cors())
@@ -379,34 +544,43 @@ async def fleet_webhooks_test(request: Request) -> JSONResponse:
             "active_patterns": overview.get("active_patterns"),
         },
     }
+    policy = webhook_egress_policy()
     results: list[dict[str, Any]] = []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=3.0)) as client:
-        for item in items:
-            callback_url = str(item.get("callback_url") or "").strip()
+    for item in items:
+        callback_url = str(item.get("callback_url") or "").strip()
+        success = False
+        status_code = None
+        try:
+            status_code = await policy.post_json(
+                callback_url,
+                payload,
+                feature="controller_webhook_test",
+                timeout=httpx.Timeout(5.0, connect=3.0),
+            )
+            success = 200 <= status_code < 300
+        except EgressPolicyError:
+            status_code = 0
             success = False
-            status_code = None
-            try:
-                resp = await client.post(callback_url, json=payload)
-                status_code = int(resp.status_code)
-                success = 200 <= resp.status_code < 300
-            except Exception:
-                success = False
-            await store.log_controller_webhook_delivery(
-                controller_id,
-                str(item.get("id") or ""),
-                event="test",
-                callback_url=callback_url,
-                success=success,
-                status_code=status_code,
-                payload=payload,
-                is_test=True,
-            )
-            results.append(
-                {
-                    "webhook_id": item.get("id"),
-                    "callback_url": callback_url,
-                    "success": success,
-                    "status_code": status_code,
-                }
-            )
+        except (httpx.HTTPError, OSError):
+            success = False
+        except Exception:
+            success = False
+        await store.log_controller_webhook_delivery(
+            controller_id,
+            str(item.get("id") or ""),
+            event="test",
+            callback_url=callback_url,
+            success=success,
+            status_code=status_code,
+            payload=payload,
+            is_test=True,
+        )
+        results.append(
+            {
+                "webhook_id": item.get("id"),
+                **({"callback_url": callback_url} if is_admin else _redact_webhook_url(callback_url)),
+                "success": success,
+                "status_code": status_code,
+            }
+        )
     return JSONResponse({"ok": True, "controller_id": controller_id, "results": results}, headers=_cors())

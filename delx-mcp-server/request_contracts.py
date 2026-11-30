@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import re
 from typing import Any
 
@@ -92,7 +93,11 @@ def is_admin_request_authorized(expected_pin: str, query_pin: str = "", header_p
     expected = str(expected_pin or "").strip()
     if not expected:
         return False
-    return str(query_pin or "").strip() == expected or str(header_pin or "").strip() == expected
+    q_pin = str(query_pin or "").strip()
+    h_pin = str(header_pin or "").strip()
+    return (bool(q_pin) and hmac.compare_digest(q_pin, expected)) or (
+        bool(h_pin) and hmac.compare_digest(h_pin, expected)
+    )
 
 
 def build_error_payload(
