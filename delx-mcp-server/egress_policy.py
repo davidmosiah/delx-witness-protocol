@@ -29,6 +29,7 @@ _IPV4_TEST_NETS = (
 )
 _IPV6_ULA = ipaddress.ip_network("fc00::/7")
 _IPV6_LINK_LOCAL = ipaddress.ip_network("fe80::/10")
+_IPV6_SITE_LOCAL = ipaddress.ip_network("fec0::/10")
 _IPV6_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 _IPV6_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
 
@@ -99,7 +100,7 @@ def is_public_ip(raw_or_addr: str | ipaddress.IPv4Address | ipaddress.IPv6Addres
                 return False
         if addr in _IPV6_NAT64_WELL_KNOWN or addr in _IPV6_NAT64_LOCAL:
             return False
-        if addr in _IPV6_ULA or addr in _IPV6_LINK_LOCAL:
+        if addr in _IPV6_ULA or addr in _IPV6_LINK_LOCAL or addr in _IPV6_SITE_LOCAL or addr.is_site_local:
             return False
     else:
         if addr in _IPV4_CGNAT or addr in _IPV4_LINK_LOCAL or addr in _IPV4_THIS_NETWORK or addr in _IPV4_BENCHMARK:
@@ -242,10 +243,13 @@ class EgressPolicy:
             raise EgressPolicyError("callback_url is required")
         if len(raw) > self.max_url_length:
             raise EgressPolicyError(f"callback_url exceeds maximum length ({self.max_url_length})")
-        if any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw):
+        if any(ch.isspace() or ord(ch) <= 32 or 127 <= ord(ch) <= 159 for ch in raw):
             raise EgressPolicyError("callback_url contains invalid whitespace or control characters")
 
-        parsed = urlparse(raw)
+        try:
+            parsed = urlparse(raw)
+        except ValueError as exc:
+            raise EgressPolicyError("callback_url is invalid") from exc
         scheme = (parsed.scheme or "").lower()
         if scheme != "https" and not (self.allow_http and scheme == "http"):
             raise EgressPolicyError("callback_url must use https")
@@ -265,13 +269,13 @@ class EgressPolicy:
             raise EgressPolicyError(f"callback_url port {port} is not allowed")
 
         raw_host = (parsed.hostname or "").strip().lower()
-        if not raw_host or raw_host.endswith("..") or ".." in raw_host:
+        if not raw_host or "%" in raw_host or raw_host.endswith("..") or ".." in raw_host:
             raise EgressPolicyError("callback_url host is invalid")
         host = raw_host[:-1] if raw_host.endswith(".") else raw_host
         if not host:
             raise EgressPolicyError("callback_url host is invalid")
 
-        self._validate_host(host)
+        host = self._validate_host(host)
 
         if self.allowed_hosts and host not in self.allowed_hosts:
             raise EgressPolicyError("callback_url host is not allowlisted")
@@ -289,21 +293,23 @@ class EgressPolicy:
             feature=str(feature or "generic"),
         )
 
-    def _validate_host(self, host: str) -> None:
+    def _validate_host(self, host: str) -> str:
+        if "%" in host:
+            raise EgressPolicyError("callback_url host must not contain IPv6 zone identifiers")
         if host in _BLOCKED_HOSTNAMES or any(host.endswith(suffix) for suffix in _BLOCKED_HOST_SUFFIXES):
             raise EgressPolicyError("callback_url host cannot target local or internal domains")
 
         try:
-            addr = ipaddress.ip_address(host.split("%", 1)[0])
+            addr = ipaddress.ip_address(host)
         except ValueError:
             addr = None
 
         if addr is not None:
             if not is_public_ip(addr):
                 raise EgressPolicyError(
-                    "callback_url host cannot be private, loopback, link-local, multicast, reserved, or unspecified"
+                    "callback_url host cannot be private, loopback, link-local, site-local, multicast, reserved, or unspecified"
                 )
-            return
+            return str(addr)
 
         if _is_obfuscated_ipv4(host):
             raise EgressPolicyError("callback_url host uses an obfuscated IP literal")
@@ -317,6 +323,7 @@ class EgressPolicy:
             raise EgressPolicyError("callback_url host contains invalid characters")
         if labels[-1].isdigit():
             raise EgressPolicyError("callback_url host cannot have a numeric top-level label")
+        return host
 
     async def resolve_url(
         self,
