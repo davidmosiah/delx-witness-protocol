@@ -7,7 +7,8 @@ snapshots and private forks may not receive backports.
 
 ## Reporting a vulnerability
 
-Email `support@delx.ai` with:
+Report security vulnerabilities privately via [Delx Security Disclosure](https://security.delx.ai/disclosure)
+or by emailing `support@delx.ai` with:
 
 - affected endpoint or component;
 - reproduction steps and impact;
@@ -30,6 +31,13 @@ general-purpose tenant-isolation boundary**. Operators and callers must assume:
   consent-gated public-session endpoint.
 - Stable A2A/stateful flows use an agent ID and token; callers must protect the
   token as a credential.
+- Fleet and controller endpoints (`/api/v1/fleet/{controller_id}/*`) fail closed
+  and require either a configured `PROTOCOL_ADMIN_PIN` (`x-delx-admin-pin`
+  header) or an internally provisioned controller token (`x-delx-controller-token`).
+- Controller and wellness webhooks enforce HTTPS-only public egress on port 443
+  with DNS validation at registration and delivery time, IP pinning against DNS
+  rebinding, `follow_redirects=False`, bounded response handling, and per-controller
+  limits.
 - LLM providers, Sentry, Supabase, payment facilitators, and URL/DNS/TLS utility
   targets are outbound systems when their features are enabled.
 - Stateless web utilities process caller-supplied targets and must retain their

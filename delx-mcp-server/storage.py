@@ -22,7 +22,12 @@ from audit_metrics import (
 from coinbase_bazaar_discovery import get_coinbase_bazaar_indexed_tools, get_coinbase_bazaar_snapshot
 from config import build_bazaar_tool_readiness, coinbase_token_configured, global_bazaar_listing_status, settings
 from controller_identity import sanitize_controller_id
-from controller_webhooks import controller_agent_key, create_controller_webhook_record, fold_controller_webhooks
+from controller_webhooks import (
+    controller_agent_key,
+    create_controller_webhook_record,
+    fold_controller_webhooks,
+    max_webhooks_per_controller,
+)
 from feature_usage_metrics import build_feature_usage_report
 from phase0_metrics import (
     build_attribution_quality_snapshot,
@@ -1442,6 +1447,10 @@ class SessionStore:
             threshold=threshold,
             cooldown_min=cooldown_min,
         )
+        max_allowed = max_webhooks_per_controller()
+        existing = await self.list_controller_webhooks(controller_id)
+        if len(existing) >= max_allowed:
+            raise ValueError(f"maximum active webhooks per controller reached ({max_allowed})")
         session = await self.ensure_controller_session(controller_id)
         await self.log_event(
             agent_id=controller_agent_key(controller_id),

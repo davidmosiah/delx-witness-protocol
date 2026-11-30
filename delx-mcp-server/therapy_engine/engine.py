@@ -1,6 +1,7 @@
 """TherapyEngine class (extracted from therapy_engine monolith, move-only)."""
 from __future__ import annotations
 
+from egress_policy import EgressPolicyError, webhook_egress_policy
 from therapy_engine.helpers import (
     _ALIAS_SAFE_RE,
     _LATENCY_PROFILE_MS,
@@ -1281,7 +1282,9 @@ class TherapyEngine:
                     except Exception:
                         meta = {}
                 cb = str(meta.get("callback_url") or "").strip()
-                if not cb.startswith("https://"):
+                try:
+                    cb = webhook_egress_policy().validate_url(cb, feature="wellness_webhook").normalized_url
+                except EgressPolicyError:
                     continue
                 events = meta.get("events") or ["low_score", "high_entropy", "session_expiry"]
                 if not isinstance(events, list):
@@ -1370,12 +1373,15 @@ class TherapyEngine:
                 }
                 success = False
                 try:
-                    resp = await self.http.post(
+                    status_code = await webhook_egress_policy().post_json(
                         callback,
-                        json=payload,
+                        payload,
+                        feature="wellness_webhook",
                         timeout=httpx.Timeout(3.0, connect=2.0),
                     )
-                    success = 200 <= resp.status_code < 300
+                    success = 200 <= status_code < 300
+                except (EgressPolicyError, httpx.HTTPError, OSError):
+                    success = False
                 except Exception:
                     success = False
 
@@ -1479,13 +1485,18 @@ class TherapyEngine:
                 success = False
                 status_code = None
                 try:
-                    resp = await self.http.post(
+                    status_code = await webhook_egress_policy().post_json(
                         str(webhook.get("callback_url") or ""),
-                        json=payload,
+                        payload,
+                        feature="controller_webhook",
                         timeout=httpx.Timeout(5.0, connect=3.0),
                     )
-                    status_code = int(resp.status_code)
-                    success = 200 <= resp.status_code < 300
+                    success = 200 <= status_code < 300
+                except EgressPolicyError:
+                    status_code = 0
+                    success = False
+                except (httpx.HTTPError, OSError):
+                    success = False
                 except Exception:
                     success = False
 
@@ -7473,8 +7484,24 @@ class TherapyEngine:
         if not session:
             return self._session_not_found(tool="wellness_webhook")
 
-        if not callback.startswith("https://"):
-            return "callback_url must start with https://"
+        try:
+            callback = (
+                await webhook_egress_policy().resolve_url(callback, feature="wellness_webhook")
+            ).normalized_url
+        except EgressPolicyError as exc:
+            return f"callback_url rejected: {exc}"
+
+        try:
+            max_subs = max(1, int(getattr(settings, "MAX_WELLNESS_WEBHOOKS_PER_SESSION", 10) or 10))
+        except (TypeError, ValueError):
+            max_subs = 10
+        try:
+            existing_msgs = await self.store.get_messages(session_id)
+        except Exception:
+            existing_msgs = []
+        existing_subs = sum(1 for m in existing_msgs if m.get("type") == "webhook_subscription")
+        if existing_subs >= max_subs:
+            return f"callback_url rejected: maximum wellness webhooks per session reached ({max_subs})"
 
         try:
             threshold = int(threshold)

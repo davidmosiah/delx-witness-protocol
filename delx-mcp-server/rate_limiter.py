@@ -99,7 +99,8 @@ CORS_HEADERS = [
     [
         b"access-control-allow-headers",
         (
-            b"content-type, x-delx-agent-id, x-delx-agent-token, x-agent-id, x-openclaw-agent-id, "
+            b"content-type, authorization, x-delx-agent-id, x-delx-agent-token, "
+            b"x-delx-controller-token, x-delx-admin-pin, x-agent-id, x-openclaw-agent-id, "
             b"x-delx-session-id, x-session-id, x-delx-source, x-delx-context-id, "
             b"x-delx-controller-id, x-controller-id, x-delx-ref-agent-id, x-delx-cli-version, "
             b"x-delx-install-id, x-payment, payment-signature, x-payment-provider, x-402-provider"

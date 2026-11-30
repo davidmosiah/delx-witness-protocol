@@ -61,4 +61,4 @@ limits, and output sanitization when changing utility code.
 3. Rotate exposed credentials and agent/admin tokens.
 4. Review database access, outbound calls, and deployment history.
 5. Restore from a known-good release and verified backup.
-6. Report repository vulnerabilities privately to `support@delx.ai`.
+6. Report repository vulnerabilities privately via https://security.delx.ai/disclosure or `support@delx.ai`.

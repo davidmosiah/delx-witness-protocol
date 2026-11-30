@@ -12,7 +12,15 @@ from starlette.requests import Request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import server as server_mod
-from controller_webhooks import create_controller_webhook_record, delivery_allowed, fold_controller_webhooks
+from agent_identity import hash_agent_token
+from controller_webhooks import (
+    controller_agent_key,
+    create_controller_webhook_record,
+    delivery_allowed,
+    fold_controller_webhooks,
+)
+from egress_policy import EgressPolicy
+from routes import fleet_admin as fleet_admin_mod
 from supabase_store import SupabaseSessionStore
 
 
@@ -121,8 +129,13 @@ class FleetWebhookTestRouteContracts(unittest.IsolatedAsyncioTestCase):
     async def test_fleet_webhook_test_falls_back_when_overview_lookup_times_out(self):
         deliveries: list[dict[str, object]] = []
         callback_calls: list[dict[str, object]] = []
+        controller_key = controller_agent_key("audit-controller")
+        token_hash = hash_agent_token("audit-controller-secret")
 
         class _FakeStore:
+            async def get_agent_credential_hash(self, agent_id: str):
+                return token_hash if agent_id == controller_key else ""
+
             async def list_controller_webhooks(self, controller_id: str):
                 return [
                     {
@@ -159,40 +172,32 @@ class FleetWebhookTestRouteContracts(unittest.IsolatedAsyncioTestCase):
                     }
                 )
 
-        class _FakeAsyncClient:
-            def __init__(self, *args, **kwargs):
-                return None
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, exc_type, exc, tb):
-                return False
-
-            async def post(self, url: str, json: dict | None = None):
-                callback_calls.append({"url": url, "json": json})
-
-                class _Response:
-                    status_code = 200
-
-                return _Response()
+        async def _fake_post_json(self, url: str, payload: dict, **kwargs):
+            callback_calls.append({"url": url, "json": payload})
+            return 200
 
         scope = {
             "type": "http",
             "method": "POST",
             "path": "/api/v1/fleet/audit-controller/webhooks/test",
-            "headers": [],
+            "headers": [(b"x-delx-controller-token", b"audit-controller-secret")],
             "path_params": {"controller_id": "audit-controller"},
             "query_string": b"",
         }
 
-        with mock.patch.object(server_mod, "store", _FakeStore()), mock.patch.object(server_mod.httpx, "AsyncClient", _FakeAsyncClient):
+        fleet_admin_mod._webhook_test_limiter._requests.clear()
+        with (
+            mock.patch.object(server_mod, "store", _FakeStore()),
+            mock.patch.object(EgressPolicy, "post_json", _fake_post_json),
+        ):
             response = await server_mod.fleet_webhooks_test(Request(scope))
 
         payload = json.loads(response.body.decode("utf-8"))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(payload["ok"], True)
         self.assertEqual(payload["results"][0]["success"], True)
+        self.assertNotIn("callback_url", payload["results"][0])
+        self.assertEqual(payload["results"][0]["callback_url_redacted"], "https://example.com/...")
         self.assertEqual(callback_calls[0]["url"], "https://example.com/webhook")
         self.assertEqual(
             callback_calls[0]["json"]["data"],

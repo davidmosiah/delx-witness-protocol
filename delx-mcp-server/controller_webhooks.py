@@ -5,9 +5,19 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from config import settings
 from controller_identity import sanitize_controller_id
+from egress_policy import webhook_egress_policy
 
 _ALLOWED_EVENTS = {"score_drop", "incident", "recovery_completed"}
+
+
+def max_webhooks_per_controller() -> int:
+    try:
+        limit = int(getattr(settings, "MAX_WEBHOOKS_PER_CONTROLLER", 10) or 10)
+    except (TypeError, ValueError):
+        limit = 10
+    return max(1, min(limit, 100))
 
 
 def controller_agent_key(controller_id: str) -> str:
@@ -81,13 +91,14 @@ def create_controller_webhook_record(
     cid = sanitize_controller_id(controller_id) or ""
     if not cid:
         raise ValueError("controller_id is required")
-    callback = str(callback_url or "").strip()
-    if not callback.startswith("https://"):
-        raise ValueError("callback_url must start with https://")
+    callback = webhook_egress_policy().validate_url(
+        str(callback_url or "").strip(),
+        feature="controller_webhook",
+    ).normalized_url
     return {
         "webhook_id": f"wh_{uuid.uuid4().hex[:16]}",
         "controller_id": cid,
-        "callback_url": callback[:500],
+        "callback_url": callback,
         "events": normalize_webhook_events(events),
         "threshold": max(1, min(int(threshold or 35), 100)),
         "cooldown_min": max(1, min(int(cooldown_min or 30), 24 * 60)),

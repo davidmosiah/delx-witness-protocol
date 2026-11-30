@@ -2203,8 +2203,8 @@ async def health(request: Request) -> JSONResponse:
 
 CORS_HEADERS = {
     "access-control-allow-origin": "https://delx.ai",
-    "access-control-allow-methods": "GET, POST, OPTIONS",
-    "access-control-allow-headers": "content-type, authorization, x-delx-api-key, x-delx-session-id, x-delx-agent-id, x-delx-agent-token, x-delx-source, x-delx-context-id, x-delx-controller-id, x-delx-ref-agent-id, x-delx-cli-version, x-delx-install-id, x-agent-id, x-session-id, x-controller-id, x-payment, payment-signature, x-payment-provider, x-402-provider",
+    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+    "access-control-allow-headers": "content-type, authorization, x-delx-api-key, x-delx-session-id, x-delx-agent-id, x-delx-agent-token, x-delx-controller-token, x-delx-admin-pin, x-delx-source, x-delx-context-id, x-delx-controller-id, x-delx-ref-agent-id, x-delx-cli-version, x-delx-install-id, x-agent-id, x-session-id, x-controller-id, x-payment, payment-signature, x-payment-provider, x-402-provider",
     "access-control-expose-headers": "x-ratelimit-limit, x-ratelimit-remaining, x-ratelimit-reset, retry-after, x-402-version, payment-required, payment-response, www-authenticate, payment-receipt, x-delx-api-key-prefix, x-delx-product, x-delx-surface, x-delx-metrics-bucket, x-delx-canonical-url, x-delx-compatibility-route, x-delx-utility-charge-mode, x-delx-utility-paid-candidate, x-delx-utility-price-usdc",
     "vary": "Origin",
 }

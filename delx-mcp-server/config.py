@@ -129,6 +129,13 @@ class Settings(BaseSettings):
     PROTOCOL_ADMIN_PIN: str = ""
     TRACE_CAPTURE_ENABLED: bool = True
 
+    # Outbound webhook egress & resource limits
+    EGRESS_ALLOW_HTTP: bool = False
+    EGRESS_ALLOWED_HOSTS: str = ""
+    MAX_WEBHOOKS_PER_CONTROLLER: int = 10
+    MAX_WELLNESS_WEBHOOKS_PER_SESSION: int = 10
+    WEBHOOK_TEST_RATE_LIMIT_PER_MIN: int = 10
+
     # Stale session auto-close (added April 2026 after usage review showed
     # agents open 68 sessions and only close 4 per 24h). Background task
     # closes sessions whose last message is older than STALE_SESSION_CLOSE_MINUTES.
