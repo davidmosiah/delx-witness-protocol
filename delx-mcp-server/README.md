@@ -217,14 +217,14 @@ The included `Dockerfile` is the shortest reproducible deployment path:
 ```bash
 cd delx-mcp-server
 cp .env.example .env
-docker build -t delx-witness-protocol:3.3.2 .
+docker build -t delx-witness-protocol:3.3.3 .
 docker volume create delx-state
 docker run --rm --name delx-witness-protocol \
   --env-file .env \
   -e DATABASE_PATH=/app/state/delx_therapist.db \
   -p 127.0.0.1:8005:8005 \
   -v delx-state:/app/state \
-  delx-witness-protocol:3.3.2
+  delx-witness-protocol:3.3.3
 ```
 
 For a native Python deployment, install this directory at
