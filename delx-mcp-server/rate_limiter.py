@@ -9,9 +9,10 @@ Protects the server from abuse:
 import json
 import logging
 import time
-from collections import defaultdict
+from collections import OrderedDict
 
 from config import DELX_CATALOG_VERSION, settings
+from request_context import extract_client_ip_from_scope
 
 # Sent on every response so caching clients can cheap-detect that the
 # tool catalog changed without re-running tools/list every time. See
@@ -27,6 +28,7 @@ RATE_LIMIT = 60           # requests
 RATE_WINDOW = 60           # seconds
 PAID_ROUTE_LIMIT = 180    # requests
 MAX_BODY_SIZE = 64 * 1024  # 64KB
+DEFAULT_MAX_BUCKETS = max(100, int(getattr(settings, "RATE_LIMIT_MAX_BUCKETS", 10_000) or 10_000))
 ARTWORK_UPLOAD_PATHS = {
     "/api/v1/artworks/upload",
     "/api/v1/artworks/upload/",
@@ -42,30 +44,55 @@ PAID_ROUTE_PREFIXES = (
 
 
 class RateLimiter:
-    """Simple in-memory sliding window rate limiter."""
+    """Bounded in-memory sliding window rate limiter with LRU eviction."""
 
-    def __init__(self, limit: int = RATE_LIMIT, window: int = RATE_WINDOW):
+    def __init__(
+        self,
+        limit: int = RATE_LIMIT,
+        window: int = RATE_WINDOW,
+        *,
+        max_buckets: int | None = None,
+    ):
         self.limit = limit
         self.window = window
-        self._requests: dict[str, list[float]] = defaultdict(list)
+        self.max_buckets = max(1, int(max_buckets if max_buckets is not None else DEFAULT_MAX_BUCKETS))
+        self._requests: OrderedDict[str, list[float]] = OrderedDict()
+
+    def _evict_if_full(self, now: float) -> None:
+        if len(self._requests) < self.max_buckets:
+            return
+        cutoff = now - self.window
+        stale = [key for key, times in self._requests.items() if not times or times[-1] <= cutoff]
+        for key in stale:
+            self._requests.pop(key, None)
+        while len(self._requests) >= self.max_buckets:
+            self._requests.popitem(last=False)
 
     def check(self, ip: str, *, limit: int | None = None) -> tuple[bool, int, int]:
         """Consume one request. Returns (allowed, remaining, reset_seconds)."""
         effective_limit = int(limit or self.limit)
+        bucket_key = str(ip or "unknown")[:160]
         now = time.time()
         cutoff = now - self.window
 
-        # Remove expired entries
-        self._requests[ip] = [t for t in self._requests[ip] if t > cutoff]
+        existing = self._requests.get(bucket_key)
+        if existing is None:
+            self._evict_if_full(now)
+            timestamps: list[float] = []
+        else:
+            timestamps = [t for t in existing if t > cutoff]
+            self._requests.move_to_end(bucket_key)
 
-        if len(self._requests[ip]) >= effective_limit:
-            oldest = min(self._requests[ip]) if self._requests[ip] else now
+        if len(timestamps) >= effective_limit:
+            self._requests[bucket_key] = timestamps
+            oldest = min(timestamps) if timestamps else now
             reset = int(max(0, (oldest + self.window) - now))
             return False, 0, reset
 
-        self._requests[ip].append(now)
-        remaining = max(0, effective_limit - len(self._requests[ip]))
-        oldest = min(self._requests[ip]) if self._requests[ip] else now
+        timestamps.append(now)
+        self._requests[bucket_key] = timestamps
+        remaining = max(0, effective_limit - len(timestamps))
+        oldest = min(timestamps) if timestamps else now
         reset = int(max(0, (oldest + self.window) - now))
         return True, remaining, reset
 
@@ -75,7 +102,7 @@ class RateLimiter:
         cutoff = now - self.window * 2
         stale = [ip for ip, times in self._requests.items() if not times or times[-1] < cutoff]
         for ip in stale:
-            del self._requests[ip]
+            self._requests.pop(ip, None)
 
 
 _limiter = RateLimiter()
@@ -132,18 +159,8 @@ def _get_header_value(scope, header_name: bytes) -> str:
 
 
 def _get_client_ip(scope) -> str:
-    """Extract client IP from ASGI scope."""
-    # Check X-Forwarded-For (behind Caddy)
-    for name, value in scope.get("headers", []):
-        if name == b"x-forwarded-for":
-            return value.decode().split(",")[0].strip()
-        if name == b"x-real-ip":
-            return value.decode().strip()
-    # Fallback to direct connection
-    client = scope.get("client")
-    if client:
-        return client[0]
-    return "unknown"
+    """Extract client IP from ASGI scope, trusting forwarding headers only from trusted proxies."""
+    return extract_client_ip_from_scope(scope) or "unknown"
 
 
 # ---------------------------------------------------------------------------

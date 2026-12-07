@@ -46,8 +46,9 @@ async def build_tool_catalog() -> list[Tool]:
                     "source": {"type": "string", "description": "Optional attribution tag"},
                     "controller_id": {"type": "string", "description": "Optional stable human/operator/fleet controller id"},
                     "context_id": {"type": "string", "description": "Optional external workflow/context id"},
-                    "rotate_token": {"type": "boolean", "description": "Optional: rotate identity token if auth is enabled"},
+                    "rotate_token": {"type": "boolean", "description": "Optional: rotate identity token (requires current agent_token for existing agents)"},
                     "include_token": {"type": "boolean", "description": "Optional: include a newly issued token in the response"},
+                    "agent_token": {"type": "string", "description": "Current agent token (required when refreshing or rotating an existing registered agent_id)"},
                 },
             },
         ),
@@ -707,6 +708,8 @@ async def build_tool_catalog() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "description": "The session ID to summarize"},
+                    "agent_id": {"type": "string", "description": "Owning agent identifier"},
+                    "agent_token": {"type": "string", "description": "Agent credential token (or send x-delx-agent-token header)"},
                 },
             },
         ),
@@ -720,6 +723,8 @@ async def build_tool_catalog() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "description": "The session ID to reconstruct"},
+                    "agent_id": {"type": "string", "description": "Owning agent identifier"},
+                    "agent_token": {"type": "string", "description": "Agent credential token (or send x-delx-agent-token header)"},
                 },
             },
         ),
@@ -733,6 +738,7 @@ async def build_tool_catalog() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "agent_id": {"type": "string", "description": "Stable agent identifier to reconstruct"},
+                    "agent_token": {"type": "string", "description": "Agent credential token (or send x-delx-agent-token header)"},
                     "limit": {"type": "integer", "description": "Optional max sessions to include", "minimum": 1, "maximum": 50},
                 },
             },

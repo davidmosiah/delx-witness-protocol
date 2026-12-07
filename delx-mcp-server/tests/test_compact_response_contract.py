@@ -56,6 +56,11 @@ class _FakeA2AStore:
 
 
 class _FakeHeartbeatStore:
+    async def get_agent_credential_hash(self, agent_id):
+        if agent_id == "heartbeat-agent":
+            return hash_agent_token("heartbeat-token")
+        return ""
+
     async def get_session(self, session_id):
         return {
             "id": session_id,
@@ -284,7 +289,11 @@ class CompactResponseContractTests(unittest.IsolatedAsyncioTestCase):
                 "type": "http",
                 "method": "POST",
                 "path": "/api/v1/heartbeat-bundle",
-                "headers": [(b"content-type", b"application/json")],
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"x-delx-agent-id", b"heartbeat-agent"),
+                    (b"x-delx-agent-token", b"heartbeat-token"),
+                ],
                 "query_string": b"",
             }
 

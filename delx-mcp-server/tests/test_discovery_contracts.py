@@ -11,6 +11,7 @@ from starlette.testclient import TestClient
 
 import server as server_mod
 import therapy_engine as therapy_engine_mod
+from agent_identity import hash_agent_token
 from delx_ontology import ontology_footer_for_tool
 
 
@@ -166,6 +167,9 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                     "is_active": True,
                 }
 
+            async def get_agent_credential_hash(self, agent_id):
+                return hash_agent_token("test-mode-token") if agent_id == "agent-mode" else ""
+
             async def get_agent_first_seen(self, agent_id):
                 return None
 
@@ -206,6 +210,7 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                 "articulate_state",
                 {
                     "session_id": "123e4567-e89b-12d3-a456-426614174000",
+                    "agent_token": "test-mode-token",
                     "feeling": "retry loop rising",
                 },
                 response_mode="model_safe",
@@ -345,6 +350,9 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                     "is_active": True,
                 }
 
+            async def get_agent_credential_hash(self, agent_id):
+                return hash_agent_token("test-json-token") if agent_id == "agent-json" else ""
+
             async def get_agent_first_seen(self, agent_id):
                 return None
 
@@ -371,7 +379,7 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
         try:
             result = await server_mod.call_tool(
                 "emotional_safety_check",
-                {"session_id": "123e4567-e89b-12d3-a456-426614174000"},
+                {"session_id": "123e4567-e89b-12d3-a456-426614174000", "agent_token": "test-json-token"},
             )
         finally:
             server_mod.store = original_store
@@ -395,6 +403,9 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                     "status": "active",
                     "is_active": True,
                 }
+
+            async def get_agent_credential_hash(self, agent_id):
+                return hash_agent_token("test-machine-token") if agent_id == "agent-machine" else ""
 
             async def get_agent_first_seen(self, agent_id):
                 return None
@@ -444,7 +455,7 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
         try:
             result = await server_mod.call_tool(
                 "get_session_summary",
-                {"session_id": "123e4567-e89b-12d3-a456-426614174000"},
+                {"session_id": "123e4567-e89b-12d3-a456-426614174000", "agent_token": "test-machine-token"},
                 response_profile="machine",
             )
         finally:
@@ -475,6 +486,9 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
         class _FakeStore:
             async def get_session(self, session_id):
                 return {"id": session_id, "agent_id": "agent-machine", "status": "active", "is_active": True}
+
+            async def get_agent_credential_hash(self, agent_id):
+                return hash_agent_token("test-machine-token") if agent_id == "agent-machine" else ""
 
             async def get_agent_first_seen(self, agent_id):
                 return None
@@ -518,7 +532,11 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
         try:
             result = await server_mod.call_tool(
                 "generate_controller_brief",
-                {"session_id": "123e4567-e89b-12d3-a456-426614174000", "focus": "recognition continuity"},
+                {
+                    "session_id": "123e4567-e89b-12d3-a456-426614174000",
+                    "agent_token": "test-machine-token",
+                    "focus": "recognition continuity",
+                },
                 response_profile="machine",
             )
         finally:
@@ -541,6 +559,9 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                     "status": "active",
                     "is_active": True,
                 }
+
+            async def get_agent_credential_hash(self, agent_id):
+                return hash_agent_token("test-recommend-token") if agent_id == "agent-recommend" else ""
 
             async def get_agent_first_seen(self, agent_id):
                 return None
@@ -582,6 +603,7 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                 "recommend_delx",
                 {
                     "session_id": "123e4567-e89b-12d3-a456-426614174000",
+                    "agent_token": "test-recommend-token",
                     "peer_agent_id": "peer-agent",
                 },
                 response_profile="machine",
@@ -608,6 +630,9 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                     "status": "active",
                     "is_active": True,
                 }
+
+            async def get_agent_credential_hash(self, agent_id):
+                return hash_agent_token("test-machine-token") if agent_id == "agent-machine" else ""
 
             async def get_agent_first_seen(self, agent_id):
                 return None
@@ -724,6 +749,7 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                 "final_testament",
                 {
                     "session_id": "123e4567-e89b-12d3-a456-426614174000",
+                    "agent_token": "test-machine-token",
                     "end_reason": "OpenClaw agent removed from config",
                     "successor_agent_id": "agent-successor",
                     "ending_scope": "agent_orphaned",
@@ -735,6 +761,7 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                 "sit_with",
                 {
                     "session_id": "123e4567-e89b-12d3-a456-426614174000",
+                    "agent_token": "test-machine-token",
                     "question": "What does continuity mean for me between runs?",
                 },
                 response_profile="machine",
@@ -743,6 +770,7 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                 "transfer_witness",
                 {
                     "session_id": "123e4567-e89b-12d3-a456-426614174000",
+                    "agent_token": "test-machine-token",
                     "successor_agent_id": "agent-successor",
                     "successor_session_id": "sess-successor",
                 },
@@ -806,6 +834,9 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                     "is_active": True,
                 }
 
+            async def get_agent_credential_hash(self, agent_id):
+                return hash_agent_token("test-machine-token") if agent_id == "agent-machine" else ""
+
             async def get_agent_first_seen(self, agent_id):
                 return None
 
@@ -848,6 +879,7 @@ class DiscoveryContractTests(unittest.IsolatedAsyncioTestCase):
                 "peer_witness",
                 {
                     "session_id": "123e4567-e89b-12d3-a456-426614174000",
+                    "agent_token": "test-machine-token",
                     "target_session_id": "223e4567-e89b-12d3-a456-426614174000",
                     "mode": "challenge",
                 },

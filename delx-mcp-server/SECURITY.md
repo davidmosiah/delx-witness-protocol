@@ -18,10 +18,20 @@ for operators who self-host the runtime.
 ## Authentication and isolation
 
 Public discovery and free Protocol entrypoints are intentionally reachable.
-Stateful A2A flows use an `agent_id` plus issued agent token. This is not a
-general multi-tenant authorization system: do not place mutually untrusted
-customers on one deployment without adding an application-specific identity,
-authorization, and data-isolation layer.
+Stateful A2A/MCP/REST flows use an `agent_id` plus issued agent token
+(`x-delx-agent-token`). Re-registering or rotating an existing `agent_id`
+requires proving possession of the current token, and private per-agent or
+per-session routes fail closed without matching owner credentials (or header-only
+`x-delx-admin-pin`). Public leaderboards mask raw `agent_id`s for non-admin
+callers. This is not a general multi-tenant authorization system: do not place
+mutually untrusted customers on one deployment without adding an
+application-specific identity, authorization, and data-isolation layer.
+
+When running behind Caddy or another reverse proxy, configure
+`TRUSTED_PROXY_CIDRS` (for example `127.0.0.1/32,::1/128`) so rate limiting and
+client IP extraction trust forwarding headers only from that proxy boundary.
+With default `TRUSTED_PROXY_CIDRS=""`, `X-Forwarded-For` and `X-Real-IP` are
+ignored.
 
 Utility API keys and agent credentials are stored as hashes. Treat plaintext
 tokens returned at creation time as secrets; the server cannot recover them.

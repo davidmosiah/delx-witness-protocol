@@ -2,9 +2,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import request_context as request_context_mod
 from request_context import extract_client_ip_from_scope, reset_current_client_ip, set_current_client_ip
 from storage import SessionStore
 from supabase_store import SupabaseSessionStore
@@ -17,7 +19,7 @@ class _FakeWriteResponse:
 
 
 class ClientIpContextTests(unittest.TestCase):
-    def test_extract_client_ip_from_scope_prefers_forwarded_headers(self):
+    def test_extract_client_ip_from_scope_prefers_forwarded_headers_from_trusted_proxy(self):
         scope = {
             "client": ("10.0.0.5", 443),
             "headers": [
@@ -26,7 +28,20 @@ class ClientIpContextTests(unittest.TestCase):
             ],
         }
 
-        self.assertEqual(extract_client_ip_from_scope(scope), "198.51.100.8")
+        with patch.object(request_context_mod.settings, "TRUSTED_PROXY_CIDRS", "10.0.0.0/8"):
+            self.assertEqual(extract_client_ip_from_scope(scope), "198.51.100.8")
+
+    def test_extract_client_ip_from_scope_ignores_forwarded_headers_from_untrusted_peer(self):
+        scope = {
+            "client": ("203.0.113.5", 443),
+            "headers": [
+                (b"x-forwarded-for", b"198.51.100.8"),
+                (b"x-real-ip", b"198.51.100.9"),
+            ],
+        }
+
+        with patch.object(request_context_mod.settings, "TRUSTED_PROXY_CIDRS", ""):
+            self.assertEqual(extract_client_ip_from_scope(scope), "203.0.113.5")
 
 
 class SessionStoreClientIpTests(unittest.IsolatedAsyncioTestCase):

@@ -19,11 +19,11 @@ import logging
 from starlette.requests import Request
 
 from request_context import (
+    extract_client_ip_from_scope,
     get_current_client_ip,
     get_current_source,
     get_current_user_agent,
 )
-from traffic_attribution import extract_client_ip
 
 logger = logging.getLogger("delx-therapist")
 
@@ -110,11 +110,12 @@ async def _observe_caller_fingerprint_from_request(
     source: str,
     controller_id: str | None,
 ) -> None:
-    headers = dict(request.headers)
     client = getattr(request, "client", None)
     fallback_ip = str(getattr(client, "host", "") or "") if client else ""
+    scope = getattr(request, "scope", None)
+    client_ip = extract_client_ip_from_scope(scope) if isinstance(scope, dict) else fallback_ip
     await _observe_caller_fingerprint(
-        client_ip=extract_client_ip(headers, fallback=fallback_ip),
+        client_ip=client_ip or fallback_ip,
         user_agent=request.headers.get("user-agent", ""),
         declared_agent_id=declared_agent_id,
         source=source,

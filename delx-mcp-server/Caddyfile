@@ -1,4 +1,7 @@
 # Set DELX_DOMAIN to the public hostname before starting Caddy.
+# When deploying behind this local Caddy proxy, configure
+# TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128 in the server environment so
+# X-Forwarded-For / X-Real-IP from Caddy are trusted for client IP extraction.
 {$DELX_DOMAIN:localhost} {
     encode zstd gzip
 

@@ -850,6 +850,60 @@ async def dispatch_call_tool(
                     error_label="invalid_time_horizon",
                 )
 
+        edge_caller_agent_id = str(
+            call_arguments.get("_caller_agent_id")
+            or call_arguments.get("owner_agent_id")
+            or ""
+        ).strip()
+        edge_caller_agent_token = str(
+            call_arguments.get("agent_token")
+            or call_arguments.get("agentToken")
+            or call_arguments.get("x_delx_agent_token")
+            or ""
+        ).strip()
+
+        _AGENT_SCOPED_PRIVATE_TOOLS = {
+            "get_agent_witness_lineage",
+            "resume_session",
+            "search_witness_memory",
+            "get_lineage_graph",
+            "get_temperament_profile",
+        }
+        _SESSION_OPENER_TOOLS = {
+            "start_therapy_session",
+            "quick_session",
+            "quick_operational_recovery",
+            "crisis_intervention",
+        }
+        _PUBLIC_PASSPORT_UNSCOPED = (
+            canonical_name == "get_agent_continuity_passport"
+            and not _server()._boolish(call_arguments.get("include_private"), default=False)
+            and not str(call_arguments.get("session_id") or "").strip()
+        )
+        if canonical_name != "register_agent" and not _PUBLIC_PASSPORT_UNSCOPED:
+            protect_agent_scope = canonical_name in _AGENT_SCOPED_PRIVATE_TOOLS
+            if canonical_name in _SESSION_OPENER_TOOLS:
+                target_opener_agent = str(call_arguments.get("agent_id") or "").strip()
+                if _server().isolate_unproven_identities() or (
+                    target_opener_agent
+                    and await _server().has_registered_credential(_server().store, target_opener_agent)
+                ):
+                    protect_agent_scope = True
+            scoped_error = await _server()._require_mcp_scoped_access(
+                _server().store,
+                tool_name=canonical_name,
+                arguments=call_arguments,
+                caller_agent_id=edge_caller_agent_id,
+                caller_agent_token=edge_caller_agent_token,
+                protect_agent_scope=protect_agent_scope,
+            )
+            if scoped_error is not None:
+                return await _trace_and_return(
+                    scoped_error,
+                    is_error=True,
+                    error_label="scoped_auth_denied",
+                )
+
         session_id = call_arguments.get("session_id")
         closed_session_detected = False
         agent_id = call_arguments.get("agent_id", "unknown")
@@ -1633,6 +1687,15 @@ async def dispatch_call_tool(
         raw_trace_result: Any = None
         try:
             result = await handler()
+            if isinstance(result, _server().CallToolResult):
+                tool_ms = (time.perf_counter() - tool_t0) * 1000.0
+                is_err = bool(getattr(result, "isError", False))
+                _server()._record_tool_call(canonical_name, not is_err, tool_ms)
+                return await _trace_and_return(
+                    result,
+                    is_error=is_err,
+                    error_label="tool_error" if is_err else None,
+                )
             tool_ms = (time.perf_counter() - tool_t0) * 1000.0
             raw_trace_result = result
             _server()._record_tool_call(canonical_name, True, tool_ms)

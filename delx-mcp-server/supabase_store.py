@@ -1266,10 +1266,110 @@ class SupabaseSessionStore:
             },
         )
 
+    async def compare_and_set_agent_credential_hash(
+        self,
+        agent_id: str,
+        token_hash: str,
+        *,
+        expected_hash: str | None,
+        source: str = "register",
+        session_id: str | None = None,
+    ) -> bool:
+        """Atomically create or rotate an agent credential hash in Supabase."""
+        aid = str(agent_id or "").strip()
+        normalized_hash = str(token_hash or "").strip().lower()
+        normalized_expected = str(expected_hash or "").strip().lower()
+        if not aid:
+            raise ValueError("agent_id is required")
+        if not re.fullmatch(r"[0-9a-f]{64}", normalized_hash):
+            raise ValueError("token_hash must be a SHA-256 hex digest")
+        if expected_hash is not None and not re.fullmatch(
+            r"[0-9a-f]{64}", normalized_expected
+        ):
+            raise ValueError("expected_hash must be a SHA-256 hex digest")
+        if self._http is None:
+            raise RuntimeError("Supabase is not initialized")
+
+        now = _iso_now()
+        normalized_source = str(source or "register").strip() or "register"
+        authority = {
+            "agent_id": aid,
+            "token_hash": normalized_hash,
+            "source": normalized_source,
+            "session_id": _as_uuid_like(session_id) if session_id else None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        if expected_hash is None:
+            response = await self._http.post(
+                "/rest/v1/agent_credentials",
+                params={"on_conflict": "agent_id"},
+                json=authority,
+                headers={"prefer": "resolution=ignore-duplicates,return=representation"},
+            )
+        else:
+            response = await self._http.patch(
+                "/rest/v1/agent_credentials",
+                params={
+                    "agent_id": f"eq.{aid}",
+                    "token_hash": f"eq.{normalized_expected}",
+                },
+                json={
+                    "token_hash": normalized_hash,
+                    "source": normalized_source,
+                    "session_id": authority["session_id"],
+                    "updated_at": now,
+                },
+                headers={"prefer": "return=representation"},
+            )
+        if response.status_code == 404:
+            # Legacy Supabase schemas without agent_credentials table: guarded fallback
+            current = str(await self.get_agent_credential_hash(aid) or "").strip().lower()
+            expected = normalized_expected if expected_hash is not None else ""
+            if current != expected:
+                return False
+            await self.set_agent_credential_hash(
+                aid,
+                normalized_hash,
+                source=normalized_source,
+                session_id=session_id,
+            )
+            return True
+        if response.status_code >= 300:
+            raise RuntimeError(
+                f"Supabase credential compare-and-set failed: {response.status_code} {response.text[:160]}"
+            )
+        try:
+            rows = response.json() or []
+        except Exception:
+            rows = []
+        if not isinstance(rows, list) or not rows:
+            return False
+        await self.log_event(
+            agent_id=aid,
+            event_type="agent_identity_credential",
+            session_id=session_id,
+            metadata={"source": normalized_source, "updated_at": now},
+        )
+        return True
+
     async def get_agent_credential_hash(self, agent_id: str) -> str | None:
         aid = str(agent_id or "").strip()
         if not aid:
             return None
+        try:
+            auth_resp = await self._get(
+                "/rest/v1/agent_credentials",
+                params={"select": "token_hash", "agent_id": f"eq.{aid}", "limit": "1"},
+            )
+            if auth_resp.status_code < 300:
+                auth_rows = auth_resp.json() or []
+                if auth_rows and isinstance(auth_rows[0], dict):
+                    token_hash = str(auth_rows[0].get("token_hash") or "").strip()
+                    if token_hash:
+                        return token_hash
+        except Exception:
+            pass
         resp = await self._get(
             "/rest/v1/events",
             params={

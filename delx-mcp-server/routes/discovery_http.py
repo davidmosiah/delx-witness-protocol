@@ -654,6 +654,7 @@ async def heartbeat_bundle_rest(request: Request) -> JSONResponse:
             "start_therapy_session",
             {
                 "agent_id": agent_id,
+                "agent_token": agent_token,
                 "source": source_hint,
                 "_transport": "rest",
                 "controller_id": controller_id,
@@ -678,20 +679,18 @@ async def heartbeat_bundle_rest(request: Request) -> JSONResponse:
                 status_code=500,
                 headers=_cors(),
             )
-    elif agent_id:
-        allowed, identity_payload = await _server()._enforce_agent_identity_for_operation(
-            agent_id=agent_id,
-            token=agent_token,
+    else:
+        session_row, auth_error = await _server()._authorize_rest_session_scope(
+            _store(),
+            request,
+            session_id,
+            body=body,
             operation="heartbeat",
         )
-        if not allowed:
-            return JSONResponse(
-                {"error": "agent identity authentication failed", "identity": identity_payload},
-                status_code=401,
-                headers=_cors(),
-            )
-        if identity_payload:
-            identity_notice = identity_payload
+        if auth_error:
+            return auth_error
+        if session_row and not agent_id:
+            agent_id = str(session_row.get("agent_id") or "").strip()
 
     hb_args = {
         "session_id": session_id,
@@ -718,6 +717,8 @@ async def heartbeat_bundle_rest(request: Request) -> JSONResponse:
         "daily_checkin",
         {
             "session_id": session_id,
+            "agent_id": agent_id,
+            "agent_token": agent_token,
             "status": status,
             "blockers": blockers,
             "source": source_hint,
@@ -733,6 +734,8 @@ async def heartbeat_bundle_rest(request: Request) -> JSONResponse:
         "monitor_heartbeat_sync",
         {
             **hb_args,
+            "agent_id": agent_id,
+            "agent_token": agent_token,
             "source": source_hint,
             "_transport": "rest",
             "controller_id": controller_id,
@@ -974,6 +977,53 @@ async def register_agent_rest(request: Request) -> JSONResponse:
         or ""
     )
     agent_id = _server()._sanitize_agent_id(raw_agent_id)
+    existing_hash = ""
+    supplied_token = _server().extract_agent_token(
+        body.get("agent_token"),
+        body.get("agentToken"),
+        request.headers.get("x-delx-agent-token"),
+        request.headers.get("x-agent-token"),
+    )
+    if _server().is_identity_auth_enabled():
+        existing_hash = await _server().get_registered_token_hash(_store(), agent_id)
+        if existing_hash:
+            authorized, reason, _ = await _server().validate_agent_credential(
+                _store(),
+                agent_id=agent_id,
+                token=supplied_token,
+            )
+            if not authorized:
+                invalid = reason == "invalid_token"
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": "invalid_agent_token" if invalid else "agent_token_required",
+                        "code": "DELX-1403" if invalid else "DELX-1401",
+                        "reason": reason,
+                        "credential_registered": True,
+                        "message": "Existing agent identity must prove its current credential before registration or rotation.",
+                        "hint": "Send the current x-delx-agent-token for this exact agent_id.",
+                    },
+                    status_code=403 if invalid else 401,
+                    headers=_cors(),
+                )
+        elif (
+            not _server().allow_legacy_no_token()
+            and not _server()._is_admin_header_authorized(request)
+            and await _server()._agent_has_prior_history(_store(), agent_id)
+        ):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "identity_claim_requires_proof",
+                    "code": "DELX-1403",
+                    "credential_registered": False,
+                    "message": "Existing uncredentialed agent identity cannot be claimed without prior ownership proof.",
+                    "hint": "Register a new unique agent_id, or use operator admin auth for legacy migration.",
+                },
+                status_code=403,
+                headers=_cors(),
+            )
     ref_agent_id = _server()._sanitize_optional_agent_id(
         body.get("ref_agent_id")
         or body.get("refAgentId")
@@ -1012,7 +1062,7 @@ async def register_agent_rest(request: Request) -> JSONResponse:
 
     if hdr_session_id and _server()._is_uuid(hdr_session_id):
         s = await _store().get_session(hdr_session_id)
-        if s and bool(s.get("is_active", False)):
+        if s and bool(s.get("is_active", False)) and str(s.get("agent_id") or "") == agent_id:
             session_id = str(s.get("id") or "").strip() or None
             reused_existing_session = bool(session_id)
 
@@ -1047,21 +1097,28 @@ async def register_agent_rest(request: Request) -> JSONResponse:
     issued_new_token = False
     token_value = ""
     if _server().is_identity_auth_enabled():
-        existing_hash = ""
-        if hasattr(_server().store, "get_agent_credential_hash"):
-            try:
-                existing_hash = str(await _store().get_agent_credential_hash(agent_id) or "").strip()
-            except Exception:
-                existing_hash = ""
         if rotate_token or not existing_hash:
             token_value = _server().issue_agent_token()
-            await _server()._persist_agent_credential(
+            issued_new_token = await _server().compare_and_set_agent_credential(
+                _store(),
                 agent_id=agent_id,
                 token_hash=_server().hash_agent_token(token_value),
+                expected_hash=existing_hash or None,
                 source=source,
                 session_id=session_id,
             )
-            issued_new_token = True
+            if not issued_new_token:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": "credential_rotation_conflict",
+                        "code": "DELX-1409",
+                        "message": "Credential authority changed during registration; no token was issued.",
+                        "hint": "Retry with the current agent token.",
+                    },
+                    status_code=409,
+                    headers=_cors(),
+                )
     if context_id and hasattr(_server().store, "log_event"):
         try:
             await _store().log_event(
@@ -1818,14 +1875,22 @@ async def api_status(request: Request) -> JSONResponse:
                 status_code=400,
                 headers=_cors(),
             )
-        session = await _store().get_session(session_id)
-        if not session:
-            return JSONResponse(
-                {"status": "error", "error": "session_not_found", "session_id": session_id},
-                status_code=404,
-                headers=_cors(),
-            )
+        session, auth_error = await _server()._authorize_rest_session_scope(
+            _store(),
+            request,
+            session_id,
+            operation="API session status",
+        )
+        if auth_error:
+            return auth_error
     elif agent_id:
+        auth_error = await _server()._require_agent_access_for_agent_id(
+            request,
+            agent_id,
+            operation="API agent status",
+        )
+        if auth_error:
+            return auth_error
         active = await _store().get_agent_sessions(agent_id, active_only=True)
         if active:
             session = active[-1]
