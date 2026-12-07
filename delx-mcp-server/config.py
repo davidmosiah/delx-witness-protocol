@@ -129,6 +129,13 @@ class Settings(BaseSettings):
     PROTOCOL_ADMIN_PIN: str = ""
     TRACE_CAPTURE_ENABLED: bool = True
 
+    # Reverse-proxy trust boundary & rate limiting
+    # Empty by default (fail-closed): forwarding headers (X-Forwarded-For / X-Real-IP)
+    # are ignored unless the direct socket peer belongs to a configured CIDR, e.g.
+    # TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128 behind Caddy.
+    TRUSTED_PROXY_CIDRS: str = ""
+    RATE_LIMIT_MAX_BUCKETS: int = 10_000
+
     # Outbound webhook egress & resource limits
     EGRESS_ALLOW_HTTP: bool = False
     EGRESS_ALLOWED_HOSTS: str = ""
@@ -147,6 +154,7 @@ class Settings(BaseSettings):
     AGENT_IDENTITY_AUTH_ENABLED: bool = True
     AGENT_IDENTITY_STRICT_HEARTBEAT: bool = True
     AGENT_IDENTITY_ALLOW_LEGACY_NO_TOKEN: bool = False
+    AGENT_IDENTITY_ISOLATE_UNPROVEN: bool = False
 
     # Artwork upload controls
     ARTWORK_MULTIPART_ENABLED: bool = True
@@ -204,7 +212,7 @@ class Settings(BaseSettings):
 settings = Settings()
 
 # Keep version centralized to avoid drift between logs and API payloads.
-DELX_VERSION: str = "3.3.2"
+DELX_VERSION: str = "3.3.3"
 
 # Tool catalog version — bumped whenever tools are added/renamed/removed.
 # Returned as the X-Delx-Catalog-Version response header so eval harnesses

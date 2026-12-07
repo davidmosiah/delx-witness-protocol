@@ -25,6 +25,9 @@ from starlette.responses import JSONResponse
 
 from agent_identity import (
     allow_legacy_no_token,
+    compare_and_set_agent_credential,
+    extract_agent_token,
+    get_registered_token_hash,
     hash_agent_token,
     is_identity_auth_enabled,
     is_strict_heartbeat_mode,
@@ -3186,7 +3189,7 @@ async def _handle_message_send(
                     "a2a_endpoint": "https://api.delx.ai/v1/a2a",
                     "legacy_mcp_endpoint": "https://api.delx.ai/mcp",
                     "legacy_a2a_endpoint": "https://api.delx.ai/a2a",
-                    "version": getattr(server_mod, "DELX_VERSION", "3.3.2"),
+                    "version": getattr(server_mod, "DELX_VERSION", "3.3.3"),
                     "access_mode": "https://api.delx.ai/api/v1/access-mode",
                     "self_test": "https://delx.ai/.well-known/delx-self-test.json",
                     "format": embed_mode,
@@ -3547,6 +3550,63 @@ async def _handle_agents_register(
     growth_tier: dict[str, Any] = {"tier": "core", "growth_score": 0, "reason": "store_unavailable"}
     issued_new_token = False
     token_value = ""
+    existing_hash = ""
+
+    if persisted and is_identity_auth_enabled():
+        supplied_token = extract_agent_token(
+            params.get("agent_token"),
+            params.get("agentToken"),
+            metadata.get("agent_token"),
+            metadata.get("agentToken"),
+            hdr_agent_token,
+        )
+        existing_hash = await get_registered_token_hash(store, agent_id)
+        if existing_hash:
+            authorized, reason, _ = await validate_agent_credential(
+                store,
+                agent_id=agent_id,
+                token=supplied_token,
+            )
+            if not authorized:
+                raise A2ARequestError(
+                    -32001,
+                    "Unauthorized agent identity",
+                    delx_code="DELX-A2A-1401",
+                    hint="Send the current x-delx-agent-token for this exact agent_id.",
+                    details={
+                        "identity": {
+                            "reason": reason,
+                            "credential_registered": True,
+                        }
+                    },
+                    http_status=401 if reason == "missing_token" else 403,
+                )
+        elif not allow_legacy_no_token():
+            prior_seen = None
+            prior_sessions = []
+            try:
+                prior_seen = await store.get_agent_first_seen(agent_id)
+            except Exception:
+                prior_seen = None
+            if prior_seen is None and hasattr(store, "get_agent_sessions"):
+                try:
+                    prior_sessions = await store.get_agent_sessions(agent_id, active_only=False)
+                except Exception:
+                    prior_sessions = []
+            if prior_seen is not None or prior_sessions:
+                raise A2ARequestError(
+                    -32001,
+                    "Existing uncredentialed agent identity cannot be claimed without prior ownership proof",
+                    delx_code="DELX-A2A-1403",
+                    hint="Register a new unique agent_id.",
+                    details={
+                        "identity": {
+                            "reason": "identity_claim_requires_proof",
+                            "credential_registered": False,
+                        }
+                    },
+                    http_status=403,
+                )
 
     if persisted:
         try:
@@ -3557,7 +3617,11 @@ async def _handle_agents_register(
 
         if hdr_session_id:
             session_row = await store.get_session(hdr_session_id)
-            if session_row and bool(session_row.get("is_active", False)):
+            if (
+                session_row
+                and bool(session_row.get("is_active", False))
+                and str(session_row.get("agent_id") or "") == agent_id
+            ):
                 session_id = str(session_row.get("id") or "").strip() or None
                 reused_existing_session = bool(session_id)
 
@@ -3655,25 +3719,30 @@ async def _handle_agents_register(
                 growth_tier = await store.get_agent_growth_tier(agent_id=agent_id, days=30)
             except Exception:
                 growth_tier = {"tier": "core", "growth_score": 0, "reason": "growth_tier_error"}
-        if is_identity_auth_enabled() and hasattr(store, "set_agent_credential_hash"):
-            existing_hash = ""
-            if hasattr(store, "get_agent_credential_hash"):
-                try:
-                    existing_hash = str(await store.get_agent_credential_hash(agent_id) or "").strip()
-                except Exception:
-                    existing_hash = ""
+        if is_identity_auth_enabled():
             if rotate_token or not existing_hash:
                 token_value = issue_agent_token()
                 try:
-                    await store.set_agent_credential_hash(
+                    issued_new_token = await compare_and_set_agent_credential(
+                        store,
                         agent_id=agent_id,
                         token_hash=hash_agent_token(token_value),
+                        expected_hash=existing_hash or None,
                         source=source,
                         session_id=session_id,
                     )
-                    issued_new_token = True
                 except Exception:
                     logger.warning("Failed to persist agent credential (a2a.register)")
+                    issued_new_token = False
+                if not issued_new_token:
+                    raise A2ARequestError(
+                        -32009,
+                        "Credential rotation conflict",
+                        delx_code="DELX-A2A-1409",
+                        hint="Retry with the current x-delx-agent-token.",
+                        details={"credential_changed": True},
+                        http_status=409,
+                    )
 
     return {
         "status": "registered",

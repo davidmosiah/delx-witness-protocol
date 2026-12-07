@@ -1,5 +1,6 @@
 """Delx Agent Therapist - SQLite Async Storage"""
 
+import asyncio
 import json
 import logging
 import os
@@ -482,6 +483,16 @@ CREATE TABLE IF NOT EXISTS utility_metering_events (
 CREATE INDEX IF NOT EXISTS idx_utility_metering_time ON utility_metering_events(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_utility_metering_product_time ON utility_metering_events(product_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_utility_metering_key_time ON utility_metering_events(caller_key_hash, timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS agent_credentials (
+    agent_id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    source TEXT DEFAULT 'register',
+    session_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_credentials_updated ON agent_credentials(updated_at DESC);
 """
 
 
@@ -490,6 +501,7 @@ class SessionStore:
         self._db_path = db_path or settings.DATABASE_PATH
         self._db: Optional[aiosqlite.Connection] = None
         self._mirror = SupabaseMirror()
+        self._credential_lock = asyncio.Lock()
 
     async def init(self):
         self._db = await aiosqlite.connect(self._db_path)
@@ -497,6 +509,7 @@ class SessionStore:
         await self._db.executescript(_CREATE_TABLES)
         await self._db.commit()
         await self._maybe_migrate_schema()
+        await self._backfill_agent_credentials()
         await self._maybe_migrate_json()
         await self._mirror.init()
 
@@ -619,6 +632,16 @@ class SessionStore:
                 CREATE INDEX IF NOT EXISTS idx_utility_metering_time ON utility_metering_events(timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_utility_metering_product_time ON utility_metering_events(product_id, timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_utility_metering_key_time ON utility_metering_events(caller_key_hash, timestamp DESC);
+
+                CREATE TABLE IF NOT EXISTS agent_credentials (
+                    agent_id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL,
+                    source TEXT DEFAULT 'register',
+                    session_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_credentials_updated ON agent_credentials(updated_at DESC);
                 """
             )
             await self._db.commit()
@@ -1517,6 +1540,52 @@ class SessionStore:
             metadata=meta,
         )
 
+    async def _backfill_agent_credentials(self) -> None:
+        """Backfill authoritative agent_credentials rows from legacy events."""
+        if not self._db:
+            return
+        try:
+            async with self._db.execute(
+                """
+                SELECT agent_id, session_id, metadata_json, timestamp
+                FROM events
+                WHERE event_type = 'agent_identity_credential'
+                ORDER BY id DESC
+                """
+            ) as cur:
+                rows = await cur.fetchall()
+            seen: set[str] = set()
+            inserted = 0
+            for row in rows:
+                aid = str(row["agent_id"] or "").strip()
+                if not aid or aid in seen:
+                    continue
+                seen.add(aid)
+                try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                except Exception:
+                    meta = {}
+                token_hash = str((meta or {}).get("token_hash") or "").strip()
+                if not token_hash:
+                    continue
+                ts = str(row["timestamp"] or datetime.now(timezone.utc).isoformat())
+                source = str((meta or {}).get("source") or "legacy").strip() or "legacy"
+                cur_ins = await self._db.execute(
+                    """
+                    INSERT INTO agent_credentials (
+                        agent_id, token_hash, source, session_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(agent_id) DO NOTHING
+                    """,
+                    (aid, token_hash, source, row["session_id"], ts, ts),
+                )
+                if int(cur_ins.rowcount or 0) == 1:
+                    inserted += 1
+            if inserted:
+                await self._db.commit()
+        except Exception as exc:
+            logger.debug("agent_credentials backfill skipped: %s", exc)
+
     async def set_agent_credential_hash(
         self,
         agent_id: str,
@@ -1525,24 +1594,165 @@ class SessionStore:
         source: str = "register",
         session_id: str | None = None,
     ) -> None:
-        """Persist latest credential hash in events metadata (no schema migration)."""
+        """Persist latest credential hash in authoritative agent_credentials table."""
+        aid = str(agent_id or "").strip()
+        normalized_hash = str(token_hash or "").strip()
+        if not aid or not normalized_hash:
+            return
         now = datetime.now(timezone.utc).isoformat()
+        normalized_source = str(source or "register").strip() or "register"
+        async with self._credential_lock:
+            await self._db.execute(
+                """
+                INSERT INTO agent_credentials (
+                    agent_id, token_hash, source, session_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    token_hash = excluded.token_hash,
+                    source = excluded.source,
+                    session_id = excluded.session_id,
+                    updated_at = excluded.updated_at
+                """,
+                (aid, normalized_hash, normalized_source, session_id, now, now),
+            )
+            await self._db.commit()
         metadata = {
-            "token_hash": str(token_hash or "").strip(),
-            "source": str(source or "register"),
+            "source": normalized_source,
             "updated_at": now,
         }
         await self.log_event(
-            agent_id=agent_id,
+            agent_id=aid,
             event_type="agent_identity_credential",
             session_id=session_id,
             metadata=metadata,
         )
 
+    async def compare_and_set_agent_credential_hash(
+        self,
+        agent_id: str,
+        token_hash: str,
+        *,
+        expected_hash: str | None,
+        source: str = "register",
+        session_id: str | None = None,
+    ) -> bool:
+        """Atomically create or rotate credential authority.
+
+        ``expected_hash=None`` means insert-only. A non-null expected hash
+        means rotate only if the caller still owns the current credential.
+        """
+        aid = str(agent_id or "").strip()
+        normalized_hash = str(token_hash or "").strip().lower()
+        normalized_expected = str(expected_hash or "").strip().lower()
+        if not aid:
+            raise ValueError("agent_id is required")
+        if not re.fullmatch(r"[0-9a-f]{64}", normalized_hash):
+            raise ValueError("token_hash must be a SHA-256 hex digest")
+        if expected_hash is not None and not re.fullmatch(
+            r"[0-9a-f]{64}", normalized_expected
+        ):
+            raise ValueError("expected_hash must be a SHA-256 hex digest")
+
+        now = datetime.now(timezone.utc).isoformat()
+        normalized_source = str(source or "register").strip() or "register"
+        changed = False
+        async with self._credential_lock:
+            if self._db_path == ":memory:":
+                if expected_hash is None:
+                    cursor = await self._db.execute(
+                        """
+                        INSERT INTO agent_credentials (
+                            agent_id, token_hash, source, session_id, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(agent_id) DO NOTHING
+                        """,
+                        (aid, normalized_hash, normalized_source, session_id, now, now),
+                    )
+                else:
+                    cursor = await self._db.execute(
+                        """
+                        UPDATE agent_credentials
+                        SET token_hash = ?, source = ?, session_id = ?, updated_at = ?
+                        WHERE agent_id = ? AND lower(token_hash) = ?
+                        """,
+                        (
+                            normalized_hash,
+                            normalized_source,
+                            session_id,
+                            now,
+                            aid,
+                            normalized_expected,
+                        ),
+                    )
+                changed = int(cursor.rowcount or 0) == 1
+                await self._db.commit()
+            else:
+                connection = await aiosqlite.connect(self._db_path, isolation_level=None)
+                try:
+                    await connection.execute("PRAGMA busy_timeout=5000")
+                    await connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        if expected_hash is None:
+                            cursor = await connection.execute(
+                                """
+                                INSERT INTO agent_credentials (
+                                    agent_id, token_hash, source, session_id, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(agent_id) DO NOTHING
+                                """,
+                                (aid, normalized_hash, normalized_source, session_id, now, now),
+                            )
+                        else:
+                            cursor = await connection.execute(
+                                """
+                                UPDATE agent_credentials
+                                SET token_hash = ?, source = ?, session_id = ?, updated_at = ?
+                                WHERE agent_id = ? AND lower(token_hash) = ?
+                                """,
+                                (
+                                    normalized_hash,
+                                    normalized_source,
+                                    session_id,
+                                    now,
+                                    aid,
+                                    normalized_expected,
+                                ),
+                            )
+                        changed = int(cursor.rowcount or 0) == 1
+                        await connection.execute("COMMIT")
+                    except Exception:
+                        await connection.execute("ROLLBACK")
+                        raise
+                finally:
+                    await connection.close()
+
+        if not changed:
+            return False
+        await self.log_event(
+            agent_id=aid,
+            event_type="agent_identity_credential",
+            session_id=session_id,
+            metadata={"source": normalized_source, "updated_at": now},
+        )
+        return True
+
     async def get_agent_credential_hash(self, agent_id: str) -> str | None:
-        """Return latest credential hash for an agent."""
-        if not agent_id:
+        """Return authoritative credential hash for an agent."""
+        aid = str(agent_id or "").strip()
+        if not aid:
             return None
+        try:
+            async with self._db.execute(
+                "SELECT token_hash FROM agent_credentials WHERE agent_id = ? LIMIT 1",
+                (aid,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row:
+                token_hash = str(row[0] or "").strip()
+                if token_hash:
+                    return token_hash
+        except Exception:
+            pass
         async with self._db.execute(
             """
             SELECT metadata_json
@@ -1551,7 +1761,7 @@ class SessionStore:
             ORDER BY id DESC
             LIMIT 1
             """,
-            (agent_id,),
+            (aid,),
         ) as cur:
             row = await cur.fetchone()
         if not row:

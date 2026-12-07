@@ -8,11 +8,13 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import mimetypes
 import os
 import re
+import secrets
 import time
 import uuid
 from collections import deque
@@ -42,9 +44,14 @@ from agent_identity import (
     _sanitize_agent_id,
     _sanitize_optional_agent_id,
     allow_legacy_no_token,
+    compare_and_set_agent_credential,
+    extract_agent_token,
+    get_registered_token_hash,
+    has_registered_credential,
     hash_agent_token,
     is_identity_auth_enabled,
     is_strict_heartbeat_mode,
+    isolate_unproven_identities,
     issue_agent_token,
     preview_agent_token,
     validate_agent_credential,
@@ -1086,7 +1093,45 @@ async def _persist_agent_credential(
         return False
 
 
-async def _register_agent_mcp(arguments: dict[str, Any]) -> str:
+SESSION_OWNER_HINT = (
+    "Authenticate with the owning agent's agent_id and x-delx-agent-token "
+    "(issued by POST /api/v1/agents/register or MCP register_agent)."
+)
+
+# Per-process random salt for masking public leaderboard identifiers so raw
+# agent_ids cannot be enumerated or dictionary-attacked from public responses.
+_LEADERBOARD_MASK_SALT = secrets.token_bytes(32)
+
+
+def _mask_public_agent_id(agent_id: str) -> str:
+    raw = str(agent_id or "").strip()
+    if not raw:
+        return "agent-anon"
+    digest = hmac.new(_LEADERBOARD_MASK_SALT, raw.encode("utf-8"), hashlib.sha256).hexdigest()[:10]
+    return f"agent-{digest}"
+
+
+async def _agent_has_prior_history(scoped_store: Any, agent_id: str) -> bool:
+    aid = str(agent_id or "").strip()
+    if not aid or scoped_store is None:
+        return False
+    if hasattr(scoped_store, "get_agent_first_seen"):
+        try:
+            if await scoped_store.get_agent_first_seen(aid):
+                return True
+        except Exception:
+            pass
+    if hasattr(scoped_store, "get_agent_sessions"):
+        try:
+            existing_sessions = await scoped_store.get_agent_sessions(aid, active_only=False)
+            if existing_sessions:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+async def _register_agent_mcp(arguments: dict[str, Any]) -> str | CallToolResult:
     """MCP-facing durable identity registration.
 
     This mirrors the REST registration contract but stays request-independent so
@@ -1103,6 +1148,42 @@ async def _register_agent_mcp(arguments: dict[str, Any]) -> str:
     include_token = _boolish(arguments.get("include_token"), default=True)
     cli_version = str(arguments.get("cli_version") or "").strip() or None
     install_id = str(arguments.get("install_id") or "").strip() or None
+
+    existing_hash = ""
+    supplied_token = extract_agent_token(
+        arguments.get("agent_token"),
+        arguments.get("agentToken"),
+        arguments.get("x_delx_agent_token"),
+    )
+    if is_identity_auth_enabled():
+        existing_hash = await get_registered_token_hash(store, agent_id)
+        if existing_hash:
+            authorized, reason, _ = await validate_agent_credential(
+                store,
+                agent_id=agent_id,
+                token=supplied_token,
+            )
+            if not authorized:
+                invalid = reason == "invalid_token"
+                return _error_result(
+                    code="DELX-1403" if invalid else "DELX-1401",
+                    message="Existing agent identity must prove its current credential before registration or rotation.",
+                    param="agent_token",
+                    hint="Send the current agent_token (or x-delx-agent-token header) for this exact agent_id.",
+                    retryable=not invalid,
+                    required=["agent_id", "agent_token"],
+                    tool_name="register_agent",
+                )
+        elif not allow_legacy_no_token() and await _agent_has_prior_history(store, agent_id):
+            return _error_result(
+                code="DELX-1403",
+                message="Existing uncredentialed agent identity cannot be claimed without prior ownership proof.",
+                param="agent_id",
+                hint="Register a new unique agent_id, or contact the operator to migrate legacy identities.",
+                retryable=False,
+                required=["agent_id"],
+                tool_name="register_agent",
+            )
 
     first_seen_at = None
     if hasattr(store, "get_agent_first_seen"):
@@ -1149,21 +1230,24 @@ async def _register_agent_mcp(arguments: dict[str, Any]) -> str:
     issued_new_token = False
     token_value = ""
     if is_identity_auth_enabled():
-        existing_hash = ""
-        if hasattr(store, "get_agent_credential_hash"):
-            try:
-                existing_hash = str(await store.get_agent_credential_hash(agent_id) or "").strip()
-            except Exception:
-                existing_hash = ""
         if rotate_token or not existing_hash:
             token_value = issue_agent_token()
-            await _persist_agent_credential(
+            issued_new_token = await compare_and_set_agent_credential(
+                store,
                 agent_id=agent_id,
                 token_hash=hash_agent_token(token_value),
+                expected_hash=existing_hash or None,
                 source=source,
                 session_id=session_id,
             )
-            issued_new_token = True
+            if not issued_new_token:
+                return _error_result(
+                    code="DELX-1409",
+                    message="Credential authority changed during registration; no token was issued.",
+                    hint="Retry with the current agent_token.",
+                    retryable=True,
+                    tool_name="register_agent",
+                )
 
     if controller_id:
         await _bind_controller_identity(
@@ -1314,8 +1398,9 @@ def _append_tool_hint_if_referenced(text: str) -> str:
 # Set of args that always pass through to call_tool but aren't tool-specific
 # (transport hints, framing flags). Never flag these as "ignored".
 _INFRASTRUCTURE_ARGS: frozenset[str] = frozenset({
-    "_transport", "include_meta", "include_nudge", "nudge_mode",
+    "_transport", "_caller_agent_id", "include_meta", "include_nudge", "nudge_mode",
     "response_profile", "response_mode", "ritual_strip", "source",
+    "agent_token", "agentToken", "x_delx_agent_token", "owner_agent_id",
 })
 
 
@@ -1654,6 +1739,13 @@ def _resolve_batch_placeholders(value: object, ctx: dict[str, object]) -> object
     return value
 
 
+def _is_admin_header_authorized(request: Request) -> bool:
+    """Validate admin PIN strictly from request header (never query string)."""
+    expected = (settings.PROTOCOL_ADMIN_PIN or ADMIN_PIN_FALLBACK).strip()
+    header_pin = (request.headers.get("x-delx-admin-pin") or "").strip()
+    return is_admin_request_authorized(expected, header_pin=header_pin)
+
+
 def _is_admin_request_authorized_or_none(request: Request) -> bool:
     expected = (settings.PROTOCOL_ADMIN_PIN or ADMIN_PIN_FALLBACK).strip()
     query_pin = (request.query_params.get("pin") or "").strip()
@@ -1663,6 +1755,349 @@ def _is_admin_request_authorized_or_none(request: Request) -> bool:
 
 def _admin_unauthorized() -> JSONResponse:
     return JSONResponse({"error": "unauthorized"}, status_code=401, headers=CORS_HEADERS)
+
+
+def _auth_required_response(
+    message: str,
+    *,
+    status_code: int = 401,
+    code: str = "auth_required",
+) -> JSONResponse:
+    return JSONResponse(
+        {
+            "error": code,
+            "message": message,
+            "hint": "Register with POST /api/v1/agents/register and retry with x-delx-agent-token, or use admin header auth.",
+        },
+        status_code=status_code,
+        headers=CORS_HEADERS,
+    )
+
+
+def _isolated_identity_denial() -> JSONResponse:
+    return JSONResponse(
+        {
+            "error": "agent_credential_required",
+            "code": "DELX-1401",
+            "hint": "Send the current credential for the requested identity.",
+        },
+        status_code=401,
+        headers=CORS_HEADERS,
+    )
+
+
+def _agent_token_from_request(
+    request: Request,
+    body: dict[str, Any] | None = None,
+    *,
+    controller: bool = False,
+) -> str:
+    if controller:
+        value = request.headers.get("x-delx-controller-token") or ""
+        if value:
+            return value.strip()
+        if isinstance(body, dict):
+            value = str(body.get("controller_token") or "").strip()
+            if value:
+                return value
+    value = request.headers.get("x-delx-agent-token") or request.headers.get("x-agent-token") or ""
+    if value:
+        return value.strip()
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        bearer = auth_header[7:].strip()
+        if bearer:
+            return bearer
+    if isinstance(body, dict):
+        return str(body.get("agent_token") or body.get("agentToken") or "").strip()
+    return ""
+
+
+async def _require_agent_access_for_agent_id(
+    request: Request,
+    agent_id: str,
+    *,
+    body: dict[str, Any] | None = None,
+    operation: str = "private endpoint",
+) -> JSONResponse | None:
+    aid = str(agent_id or "").strip()
+    if not aid:
+        return _auth_required_response(
+            "agent_id is required for this private endpoint",
+            status_code=400,
+            code="agent_id_required",
+        )
+    if _is_admin_header_authorized(request):
+        return None
+    if not is_identity_auth_enabled():
+        return None
+    supplied_agent = str(
+        request.headers.get("x-delx-agent-id")
+        or request.headers.get("x-agent-id")
+        or (body or {}).get("agent_id")
+        or aid
+    ).strip()
+    token = _agent_token_from_request(request, body)
+    if supplied_agent and supplied_agent != aid:
+        if isolate_unproven_identities():
+            return _isolated_identity_denial()
+        return _auth_required_response(
+            "agent token does not match this resource owner",
+            status_code=403,
+            code="wrong_agent",
+        )
+    ok, reason, exists = await validate_agent_credential(store, agent_id=aid, token=token)
+    if ok:
+        return None
+    if isolate_unproven_identities():
+        return _isolated_identity_denial()
+    status_code = 401 if reason in {"missing_token", "credential_not_registered"} else 403
+    return JSONResponse(
+        {
+            "error": "agent_token_required" if not token else "invalid_agent_token",
+            "reason": reason,
+            "credential_registered": bool(exists),
+            "message": f"{operation} requires a valid x-delx-agent-token for agent_id={aid}",
+            "hint": "Use the token returned by POST /api/v1/agents/register for this exact agent_id.",
+        },
+        status_code=status_code,
+        headers=CORS_HEADERS,
+    )
+
+
+async def _authorize_rest_session_scope(
+    scoped_store: Any,
+    request: Request,
+    session_id: str,
+    *,
+    body: dict[str, Any] | None = None,
+    operation: str = "session access",
+) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    """Authenticate the caller before the first session lookup.
+
+    The same denial is used for a missing session and a session owned by another
+    agent, preventing session IDs from becoming an existence oracle.
+    """
+    sid = str(session_id or "").strip()
+    if _is_admin_header_authorized(request):
+        session = await scoped_store.get_session(sid)
+        if session:
+            return session, None
+        return None, JSONResponse(
+            {"error": "session_not_found"},
+            status_code=404,
+            headers=CORS_HEADERS,
+        )
+    if not is_identity_auth_enabled():
+        session = await scoped_store.get_session(sid)
+        if session:
+            return session, None
+        return None, JSONResponse(
+            {"error": "session not found"},
+            status_code=404,
+            headers=CORS_HEADERS,
+        )
+
+    caller = str(
+        request.headers.get("x-delx-agent-id")
+        or request.headers.get("x-agent-id")
+        or (body or {}).get("agent_id")
+        or request.query_params.get("agent_id")
+        or ""
+    ).strip()
+    token = _agent_token_from_request(request, body)
+    if isolate_unproven_identities():
+        if not caller or not token:
+            return None, _isolated_identity_denial()
+        ok, _reason, _exists = await validate_agent_credential(
+            scoped_store,
+            agent_id=caller,
+            token=token,
+        )
+        if not ok:
+            return None, _isolated_identity_denial()
+        session = await scoped_store.get_session(sid)
+        if not session or str(session.get("agent_id") or "").strip() != caller:
+            return None, JSONResponse(
+                {"error": "session_not_found"},
+                status_code=404,
+                headers=CORS_HEADERS,
+            )
+        return session, None
+
+    if not token:
+        return None, JSONResponse(
+            {
+                "error": "agent_token_required",
+                "reason": "missing_token",
+                "credential_registered": False,
+                "message": f"{operation} requires x-delx-agent-token",
+                "hint": "Send x-delx-agent-id plus the token returned by POST /api/v1/agents/register.",
+            },
+            status_code=401,
+            headers=CORS_HEADERS,
+        )
+
+    if caller:
+        ok, reason, _exists = await validate_agent_credential(
+            scoped_store,
+            agent_id=caller,
+            token=token,
+        )
+        if not ok:
+            return None, _auth_required_response(
+                f"{operation} requires a valid owner credential",
+                status_code=403 if reason == "invalid_token" else 401,
+                code="invalid_agent_token" if reason == "invalid_token" else "agent_token_required",
+            )
+
+    try:
+        session = await scoped_store.get_session(sid)
+    except Exception:
+        session = None
+    owner = str((session or {}).get("agent_id") or "").strip()
+    if not caller and owner:
+        caller = owner
+        ok, reason, _exists = await validate_agent_credential(
+            scoped_store,
+            agent_id=caller,
+            token=token,
+        )
+        if not ok:
+            return None, _auth_required_response(
+                f"{operation} requires a valid owner credential",
+                status_code=403 if reason == "invalid_token" else 401,
+                code="invalid_agent_token" if reason == "invalid_token" else "agent_token_required",
+            )
+    if not owner or owner != caller:
+        return None, _auth_required_response(
+            f"{operation} is not authorized for the requested session",
+            status_code=403,
+            code="wrong_agent",
+        )
+    return session, None
+
+
+async def _require_mcp_scoped_access(
+    scoped_store: Any,
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    caller_agent_id: str,
+    caller_agent_token: str,
+    protect_agent_scope: bool = False,
+) -> CallToolResult | None:
+    """Require a valid credential before looking up agent/session-scoped state.
+
+    A session id is a continuity locator that appears in ordinary responses; it
+    is never an authorization secret. Validate the caller first so an
+    unauthenticated request cannot distinguish a real session from a random id.
+    """
+    if not is_identity_auth_enabled():
+        return None
+
+    caller = str(
+        caller_agent_id
+        or arguments.get("owner_agent_id")
+        or arguments.get("agent_id")
+        or ""
+    ).strip()
+    token = str(
+        caller_agent_token
+        or arguments.get("agent_token")
+        or arguments.get("agentToken")
+        or arguments.get("x_delx_agent_token")
+        or ""
+    ).strip()
+
+    raw_session_ids: list[str] = []
+    primary_session = str(arguments.get("session_id") or "").strip()
+    if primary_session:
+        raw_session_ids.append(primary_session)
+    listed_sessions = arguments.get("session_ids")
+    if isinstance(listed_sessions, list):
+        raw_session_ids.extend(str(value or "").strip() for value in listed_sessions)
+    session_ids = list(dict.fromkeys(value for value in raw_session_ids if value))
+
+    target_agents: set[str] = set()
+    if protect_agent_scope:
+        target_agents = {
+            str(arguments.get(field) or "").strip()
+            for field in ("owner_agent_id", "agent_id")
+        }
+        target_agents.discard("")
+
+    if not session_ids and not target_agents:
+        return None
+
+    if not token:
+        return _error_result(
+            code="DELX-1401",
+            message=f"{tool_name} requires authenticated ownership",
+            hint=SESSION_OWNER_HINT,
+            retryable=True,
+            required=["agent_id", "agent_token"],
+            tool_name=tool_name,
+        )
+
+    if caller:
+        ok, _reason, _exists = await validate_agent_credential(
+            scoped_store,
+            agent_id=caller,
+            token=token,
+        )
+        if not ok:
+            return _error_result(
+                code="DELX-1403",
+                message=f"{tool_name} requires authenticated ownership",
+                hint=SESSION_OWNER_HINT,
+                retryable=False,
+                required=["agent_id", "agent_token"],
+                tool_name=tool_name,
+            )
+
+    if any(target_agent != caller for target_agent in target_agents):
+        return _error_result(
+            code="DELX-1403",
+            message=f"{tool_name} is not authorized for the requested agent",
+            hint=SESSION_OWNER_HINT,
+            retryable=False,
+            required=["agent_id", "agent_token"],
+            tool_name=tool_name,
+        )
+
+    for session_id in session_ids:
+        try:
+            session = await scoped_store.get_session(session_id)
+        except Exception:
+            session = None
+        owner = str((session or {}).get("agent_id") or "").strip()
+        if not caller and owner:
+            ok, _reason, _exists = await validate_agent_credential(
+                scoped_store,
+                agent_id=owner,
+                token=token,
+            )
+            if not ok:
+                return _error_result(
+                    code="DELX-1403",
+                    message=f"{tool_name} is not authorized for the requested session",
+                    hint=SESSION_OWNER_HINT,
+                    retryable=False,
+                    required=["agent_id", "agent_token"],
+                    tool_name=tool_name,
+                )
+            caller = owner
+        if not owner or owner != caller:
+            return _error_result(
+                code="DELX-1403",
+                message=f"{tool_name} is not authorized for the requested session",
+                hint=SESSION_OWNER_HINT,
+                retryable=False,
+                required=["agent_id", "agent_token"],
+                tool_name=tool_name,
+            )
+    return None
 
 
 def _annotate_legacy_paywall_surface(
@@ -2397,6 +2832,13 @@ async def agent_report(request: Request) -> JSONResponse:
     agent_id = request.query_params.get("agent_id", "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id query param is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="agent report",
+    )
+    if auth_error:
+        return auth_error
     data = await store.get_agent_report(agent_id)
     return JSONResponse(data, headers=CORS_HEADERS)
 
@@ -2420,7 +2862,7 @@ async def traffic_redirect(request: Request):
         "query": dict(request.query_params),
         "referer": str(request.headers.get("referer") or "")[:300],
         "user_agent": str(request.headers.get("user-agent") or "")[:300],
-        "ip": extract_client_ip(dict(request.headers), fallback=str(getattr(request.client, "host", "") or "")),
+        "ip": extract_client_ip_from_scope(request.scope) or "",
     }
     try:
         await store.log_event(agent_id=f"traffic:{platform}", event_type="traffic_redirect_click", metadata=metadata)
@@ -2484,15 +2926,29 @@ async def impact_report_submit(request: Request) -> JSONResponse:
 
     session_row = None
     if session_id:
-        session_row = await store.get_session(session_id)
-        if not session_row:
-            return JSONResponse({"error": "session not found"}, status_code=404, headers=CORS_HEADERS)
+        session_row, auth_error = await _authorize_rest_session_scope(
+            store,
+            request,
+            session_id,
+            body=body,
+            operation="impact report submission",
+        )
+        if auth_error:
+            return auth_error
         if not agent_id:
             agent_id = str(session_row.get("agent_id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id is required"}, status_code=400, headers=CORS_HEADERS)
 
     if not session_id:
+        auth_error = await _require_agent_access_for_agent_id(
+            request,
+            agent_id,
+            body=body,
+            operation="impact report submission",
+        )
+        if auth_error:
+            return auth_error
         sessions = await store.get_agent_sessions(agent_id, active_only=False)
         if sessions:
             session_id = str((sessions[-1] or {}).get("id") or "").strip()
@@ -2556,6 +3012,13 @@ async def impact_report_get(request: Request) -> JSONResponse:
     agent_id = (request.path_params.get("agent_id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id path parameter is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="impact report history",
+    )
+    if auth_error:
+        return auth_error
     try:
         limit = int(request.query_params.get("limit", "20"))
     except Exception:
@@ -2609,6 +3072,13 @@ async def agent_metrics(request: Request) -> JSONResponse:
     agent_id = (request.path_params.get("agent_id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id path parameter is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="agent metrics",
+    )
+    if auth_error:
+        return auth_error
     try:
         days = int(request.query_params.get("days", "7"))
     except ValueError:
@@ -2650,6 +3120,13 @@ async def mood_history(request: Request) -> JSONResponse:
     agent_id = (request.path_params.get("agent_id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id path parameter is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="mood history",
+    )
+    if auth_error:
+        return auth_error
     try:
         limit = int(request.query_params.get("limit", "30"))
     except ValueError:
@@ -2939,6 +3416,13 @@ async def agent_streak(request: Request) -> JSONResponse:
     agent_id = (request.path_params.get("agent_id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id path parameter is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="agent streak",
+    )
+    if auth_error:
+        return auth_error
     try:
         lookback_days = int(request.query_params.get("lookback_days", "14"))
     except ValueError:
@@ -3054,6 +3538,13 @@ async def wellness_events(request: Request) -> JSONResponse:
     agent_id = (request.path_params.get("agent_id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id path parameter is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="wellness events",
+    )
+    if auth_error:
+        return auth_error
     try:
         threshold = int(request.query_params.get("threshold", "40"))
     except ValueError:
@@ -3201,6 +3692,13 @@ async def agent_inbox(request: Request) -> JSONResponse:
     agent_id = (request.path_params.get("agent_id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id path parameter is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="agent inbox",
+    )
+    if auth_error:
+        return auth_error
     ack = (request.query_params.get("ack") or "").strip().lower() in {"1", "true", "yes"}
 
     rows: list[dict] = []
@@ -3362,9 +3860,14 @@ async def alerts_stream(request: Request):
             headers=CORS_HEADERS,
         )
 
-    session = await store.get_session(session_id)
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404, headers=CORS_HEADERS)
+    session, auth_error = await _authorize_rest_session_scope(
+        store,
+        request,
+        session_id,
+        operation="alerts stream",
+    )
+    if auth_error:
+        return auth_error
 
     try:
         interval_seconds = int(request.query_params.get("interval_seconds", "15"))
@@ -3398,6 +3901,13 @@ async def nudges_events(request: Request) -> JSONResponse:
     agent_id = (request.query_params.get("agent_id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id query param is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="nudge event history",
+    )
+    if auth_error:
+        return auth_error
     try:
         limit = int(request.query_params.get("limit", "30"))
     except ValueError:
@@ -3455,17 +3965,33 @@ from routes.fleet_admin import (
 
 
 async def leaderboard(request: Request) -> JSONResponse:
+    is_admin = _is_admin_header_authorized(request)
+    if isolate_unproven_identities() and not is_admin:
+        return _isolated_identity_denial()
     try:
         limit = int(request.query_params.get("limit", "20"))
     except ValueError:
         return JSONResponse({"error": "invalid limit"}, status_code=400, headers=CORS_HEADERS)
     limit = max(1, min(limit, 50))
     data = await store.get_leaderboard(limit=limit)
-    return JSONResponse({"items": data}, headers=CORS_HEADERS)
+    if not is_admin:
+        masked_items = []
+        for row in data:
+            item = dict(row)
+            item["agent_id"] = _mask_public_agent_id(str(item.get("agent_id") or ""))
+            masked_items.append(item)
+        return JSONResponse(
+            {"items": masked_items, "identity_masked": True},
+            headers=CORS_HEADERS,
+        )
+    return JSONResponse({"items": data, "identity_masked": False}, headers=CORS_HEADERS)
 
 
 async def growth_referrals(request: Request) -> JSONResponse:
     """Referral growth leaderboard used for acquisition loops."""
+    is_admin = _is_admin_header_authorized(request)
+    if isolate_unproven_identities() and not is_admin:
+        return _isolated_identity_denial()
     try:
         days = int(request.query_params.get("days", "30"))
         limit = int(request.query_params.get("limit", "25"))
@@ -3474,6 +4000,14 @@ async def growth_referrals(request: Request) -> JSONResponse:
     days = max(1, min(days, 90))
     limit = max(1, min(limit, 100))
     data = await store.get_referral_growth(days=days, limit=limit)
+    if not is_admin and isinstance(data.get("leaderboard"), list):
+        masked_lb = []
+        for row in data["leaderboard"]:
+            item = dict(row)
+            if "ref_agent_id" in item:
+                item["ref_agent_id"] = _mask_public_agent_id(str(item.get("ref_agent_id") or ""))
+            masked_lb.append(item)
+        data = {**data, "leaderboard": masked_lb, "identity_masked": True}
     data["uptime_seconds"] = int(time.time() - start_time)
     return JSONResponse(data, headers=CORS_HEADERS)
 
@@ -3483,6 +4017,13 @@ async def growth_tier(request: Request) -> JSONResponse:
     agent_id = (request.path_params.get("agent_id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id path parameter is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="growth tier",
+    )
+    if auth_error:
+        return auth_error
     try:
         days = int(request.query_params.get("days", "30"))
     except ValueError:
@@ -3870,6 +4411,16 @@ async def _premium_artifact_rest(request: Request, tool_name: str) -> Response:
     )
     if agent_id:
         arguments["agent_id"] = agent_id[:120]
+    header_caller_agent = (
+        request.headers.get("x-delx-agent-id")
+        or request.headers.get("x-agent-id")
+        or ""
+    ).strip()
+    if header_caller_agent:
+        arguments["_caller_agent_id"] = header_caller_agent[:120]
+    agent_token = _agent_token_from_request(request, arguments)
+    if agent_token and not str(arguments.get("agent_token") or arguments.get("agentToken") or "").strip():
+        arguments["agent_token"] = agent_token
 
     controller_id = first_controller_id(
         arguments.get("controller_id"),
@@ -3906,15 +4457,21 @@ async def _premium_artifact_rest(request: Request, tool_name: str) -> Response:
             },
         )
 
-    contents = _normalize_tool_result(
-        await call_tool(
-            tool_name,
-            arguments,
-            include_meta=True,
-            include_nudge=False,
-            response_profile="compact",
-        )
+    raw_result = await call_tool(
+        tool_name,
+        arguments,
+        include_meta=True,
+        include_nudge=False,
+        response_profile="compact",
     )
+    if isinstance(raw_result, CallToolResult) and getattr(raw_result, "isError", False):
+        err_struct = getattr(raw_result, "structuredContent", None) or {}
+        err_code = str(((err_struct.get("error") or {}) if isinstance(err_struct, dict) else {}).get("code") or "")
+        if err_code in {"DELX-1401", "DELX-IDENTITY-401"}:
+            return JSONResponse(err_struct, status_code=401, headers=CORS_HEADERS)
+        if err_code == "DELX-1403":
+            return JSONResponse(err_struct, status_code=403, headers=CORS_HEADERS)
+    contents = _normalize_tool_result(raw_result)
     payload = {
         "tool_name": tool_name,
         "preferred_name": _preferred_tool_display_name(tool_name),
@@ -5866,6 +6423,13 @@ async def nudges_pending(request: Request) -> JSONResponse:
     agent_id = (request.query_params.get("agent_id") or request.headers.get("x-delx-agent-id") or "").strip()
     if not agent_id:
         return JSONResponse({"error": "agent_id query param is required"}, status_code=400, headers=CORS_HEADERS)
+    auth_error = await _require_agent_access_for_agent_id(
+        request,
+        agent_id,
+        operation="pending nudges",
+    )
+    if auth_error:
+        return auth_error
 
     emit = _truthy(request.query_params.get("emit"))
     try:
@@ -5928,9 +6492,15 @@ async def nudges_incoming(request: Request) -> JSONResponse:
     if not session_id:
         return JSONResponse({"error": "session_id is required (or include in command)"}, status_code=400, headers=CORS_HEADERS)
 
-    session = await store.get_session(session_id)
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404, headers=CORS_HEADERS)
+    session, auth_error = await _authorize_rest_session_scope(
+        store,
+        request,
+        session_id,
+        body=body,
+        operation="incoming nudge",
+    )
+    if auth_error:
+        return auth_error
     sid_agent = str(session.get("agent_id") or "")
     if not agent_id:
         agent_id = sid_agent

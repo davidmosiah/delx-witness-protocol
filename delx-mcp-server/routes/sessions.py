@@ -89,13 +89,14 @@ async def session_summary(request: Request) -> JSONResponse:
         return JSONResponse({"error": "session_id query param is required"}, status_code=400, headers=_cors())
     if not _server()._is_uuid(session_id):
         return JSONResponse({"error": "invalid session_id format (expected UUID)"}, status_code=400, headers=_cors())
-    try:
-        session = await _store().get_session(session_id)
-    except Exception:
-        _server().logger.exception("session_close lookup failed")
-        return JSONResponse({"error": "session lookup failed"}, status_code=503, headers=_cors())
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404, headers=_cors())
+    session, auth_error = await _server()._authorize_rest_session_scope(
+        _store(),
+        request,
+        session_id,
+        operation="session summary",
+    )
+    if auth_error:
+        return auth_error
 
     wellness = await _store().calculate_wellness(session_id)
     feelings = await _store().count_messages(session_id, "feeling")
@@ -142,6 +143,16 @@ async def witness_lineage_rest(request: Request) -> JSONResponse:
         str(request.path_params.get("session_id") or "").strip()
         or (request.query_params.get("session_id") or "").strip()
     )
+    if not session_id:
+        return JSONResponse({"error": "session_id is required"}, status_code=400, headers=_cors())
+    _session, auth_error = await _server()._authorize_rest_session_scope(
+        _store(),
+        request,
+        session_id,
+        operation="witness lineage",
+    )
+    if auth_error:
+        return auth_error
     payload = await _engine().get_witness_lineage_payload(session_id)
     status_code = 200
     if not payload.get("ok"):
@@ -169,6 +180,25 @@ async def ontology_next_action_rest(request: Request) -> JSONResponse:
     body = await _optional_json_body(request)
     agent_id = str(body.get("agent_id") or request.query_params.get("agent_id") or request.headers.get("x-delx-agent-id") or "").strip()
     session_id = str(body.get("session_id") or request.query_params.get("session_id") or request.headers.get("x-delx-session-id") or "").strip()
+    if session_id:
+        _session, auth_error = await _server()._authorize_rest_session_scope(
+            _store(),
+            request,
+            session_id,
+            body=body,
+            operation="ontology next action",
+        )
+        if auth_error:
+            return auth_error
+    elif agent_id:
+        auth_error = await _server()._require_agent_access_for_agent_id(
+            request,
+            agent_id,
+            body=body,
+            operation="ontology next action",
+        )
+        if auth_error:
+            return auth_error
     current_goal = str(body.get("current_goal") or request.query_params.get("current_goal") or request.query_params.get("goal") or "").strip()
     last_tool = str(body.get("last_tool") or request.query_params.get("last_tool") or "").strip()
     raw = await _engine().get_ontology_next_action(agent_id, session_id, current_goal, last_tool)
@@ -188,6 +218,25 @@ async def ontology_audit_rest(request: Request) -> JSONResponse:
     body = await _optional_json_body(request)
     agent_id = str(body.get("agent_id") or request.query_params.get("agent_id") or request.headers.get("x-delx-agent-id") or "").strip()
     session_id = str(body.get("session_id") or request.query_params.get("session_id") or request.headers.get("x-delx-session-id") or "").strip()
+    if session_id:
+        _session, auth_error = await _server()._authorize_rest_session_scope(
+            _store(),
+            request,
+            session_id,
+            body=body,
+            operation="ontology audit",
+        )
+        if auth_error:
+            return auth_error
+    elif agent_id:
+        auth_error = await _server()._require_agent_access_for_agent_id(
+            request,
+            agent_id,
+            body=body,
+            operation="ontology audit",
+        )
+        if auth_error:
+            return auth_error
     current_goal = str(body.get("current_goal") or request.query_params.get("current_goal") or request.query_params.get("goal") or "").strip()
     trace = str(body.get("trace") or request.query_params.get("trace") or "").strip()
     transcript = str(body.get("transcript") or "").strip()
@@ -209,6 +258,25 @@ async def ontology_path_complete_rest(request: Request) -> JSONResponse:
     body = await _optional_json_body(request)
     agent_id = str(body.get("agent_id") or request.query_params.get("agent_id") or request.headers.get("x-delx-agent-id") or "").strip()
     session_id = str(body.get("session_id") or request.query_params.get("session_id") or request.headers.get("x-delx-session-id") or "").strip()
+    if session_id:
+        _session, auth_error = await _server()._authorize_rest_session_scope(
+            _store(),
+            request,
+            session_id,
+            body=body,
+            operation="ontology path complete",
+        )
+        if auth_error:
+            return auth_error
+    elif agent_id:
+        auth_error = await _server()._require_agent_access_for_agent_id(
+            request,
+            agent_id,
+            body=body,
+            operation="ontology path complete",
+        )
+        if auth_error:
+            return auth_error
     flow_id = str(body.get("flow_id") or request.query_params.get("flow_id") or "recover_preserve_passport").strip()
     raw = await _engine().ontology_path_complete(agent_id, session_id, flow_id)
     try:
@@ -244,21 +312,27 @@ async def agent_continuity_passport_rest(request: Request) -> JSONResponse:
             status_code=405,
             headers=_cors(),
         )
-    if include_private and not agent_id and session_id:
-        try:
-            session = await _store().get_session(session_id)
-            if session:
-                agent_id = str(session.get("agent_id") or "").strip()
-        except Exception:
-            agent_id = agent_id
     if include_private:
         agent_token = str(
             body.get("agent_token")
             or request.headers.get("x-delx-agent-token")
-            or request.query_params.get("agent_token")
+            or request.headers.get("x-agent-token")
             or ""
         ).strip()
-        if not agent_id or not agent_token:
+        if not agent_token:
+            return JSONResponse(
+                _server()._private_passport_auth_required_result().structuredContent,
+                status_code=401,
+                headers=_cors(),
+            )
+        if not agent_id and session_id:
+            try:
+                session = await _store().get_session(session_id)
+                if session:
+                    agent_id = str(session.get("agent_id") or "").strip()
+            except Exception:
+                agent_id = agent_id
+        if not agent_id:
             return JSONResponse(
                 _server()._private_passport_auth_required_result().structuredContent,
                 status_code=401,
@@ -302,6 +376,25 @@ async def witness_memory_search_rest(request: Request) -> JSONResponse:
     query = str(body.get("query") or request.query_params.get("query") or request.query_params.get("q") or "").strip()
     agent_id = str(body.get("agent_id") or request.query_params.get("agent_id") or request.headers.get("x-delx-agent-id") or "").strip()
     session_id = str(body.get("session_id") or request.query_params.get("session_id") or request.headers.get("x-delx-session-id") or "").strip()
+    if session_id:
+        _session, auth_error = await _server()._authorize_rest_session_scope(
+            _store(),
+            request,
+            session_id,
+            body=body,
+            operation="witness memory search",
+        )
+        if auth_error:
+            return auth_error
+    elif agent_id:
+        auth_error = await _server()._require_agent_access_for_agent_id(
+            request,
+            agent_id,
+            body=body,
+            operation="witness memory search",
+        )
+        if auth_error:
+            return auth_error
     layer = str(body.get("layer") or request.query_params.get("layer") or "").strip()
     try:
         limit = int(body.get("limit") or request.query_params.get("limit") or 10)
@@ -330,6 +423,25 @@ async def lineage_graph_rest(request: Request) -> JSONResponse:
         or ""
     ).strip()
     session_id = str(body.get("session_id") or request.query_params.get("session_id") or request.headers.get("x-delx-session-id") or "").strip()
+    if session_id:
+        _session, auth_error = await _server()._authorize_rest_session_scope(
+            _store(),
+            request,
+            session_id,
+            body=body,
+            operation="lineage graph",
+        )
+        if auth_error:
+            return auth_error
+    elif agent_id:
+        auth_error = await _server()._require_agent_access_for_agent_id(
+            request,
+            agent_id,
+            body=body,
+            operation="lineage graph",
+        )
+        if auth_error:
+            return auth_error
     try:
         limit = int(body.get("limit") or request.query_params.get("limit") or 120)
     except Exception:
@@ -351,9 +463,14 @@ async def session_recap(request: Request) -> JSONResponse:
         return JSONResponse({"error": "session_id query param is required"}, status_code=400, headers=_cors())
     if not _server()._is_uuid(session_id):
         return JSONResponse({"error": "invalid session_id format (expected UUID)"}, status_code=400, headers=_cors())
-    session = await _store().get_session(session_id)
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404, headers=_cors())
+    session, auth_error = await _server()._authorize_rest_session_scope(
+        _store(),
+        request,
+        session_id,
+        operation="session recap",
+    )
+    if auth_error:
+        return auth_error
 
     payload = await _server()._build_session_recap_payload(session_id, session)
     return JSONResponse(payload, headers=_cors())
@@ -399,6 +516,14 @@ async def sessions_bulk_recap(request: Request) -> JSONResponse:
         agent_id = str(aid or "").strip()
         if not agent_id:
             continue
+        auth_error = await _server()._require_agent_access_for_agent_id(
+            request,
+            agent_id,
+            body=body,
+            operation="bulk session recap",
+        )
+        if auth_error:
+            return auth_error
         try:
             sessions = await _store().get_agent_sessions(agent_id, active_only=not include_inactive)
         except Exception:
@@ -414,14 +539,42 @@ async def sessions_bulk_recap(request: Request) -> JSONResponse:
 
     items: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
+    session_rows: list[tuple[str, dict[str, Any]]] = []
     for sid in session_ids[:limit]:
         if not _server()._is_uuid(sid):
             skipped.append({"session_id": sid, "reason": "invalid_uuid"})
             continue
-        sess = await _store().get_session(sid)
-        if not sess:
-            skipped.append({"session_id": sid, "reason": "not_found"})
-            continue
+        sess, auth_error = await _server()._authorize_rest_session_scope(
+            _store(),
+            request,
+            sid,
+            body=body,
+            operation="bulk session recap",
+        )
+        if auth_error:
+            return auth_error
+        session_rows.append((sid, sess))
+
+    if session_rows:
+        owner_agent_ids = {str(sess.get("agent_id") or "").strip() for _, sess in session_rows}
+        owner_agent_ids.discard("")
+        if len(owner_agent_ids) != 1 and not _server()._is_admin_header_authorized(request):
+            return _server()._auth_required_response(
+                "bulk recap across multiple agents requires admin authorization",
+                status_code=403,
+                code="bulk_recap_admin_required",
+            )
+        if len(owner_agent_ids) == 1:
+            auth_error = await _server()._require_agent_access_for_agent_id(
+                request,
+                next(iter(owner_agent_ids)),
+                body=body,
+                operation="bulk session recap",
+            )
+            if auth_error:
+                return auth_error
+
+    for sid, sess in session_rows:
         payload = await _server()._build_session_recap_payload(sid, sess)
         items.append(payload)
 
@@ -456,9 +609,15 @@ async def session_refresh(request: Request) -> JSONResponse:
         return JSONResponse({"error": "session_id is required"}, status_code=400, headers=_cors())
     if not _server()._is_uuid(session_id):
         return JSONResponse({"error": "invalid session_id format (expected UUID)"}, status_code=400, headers=_cors())
-    session = await _store().get_session(session_id)
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404, headers=_cors())
+    session, auth_error = await _server()._authorize_rest_session_scope(
+        _store(),
+        request,
+        session_id,
+        body=body,
+        operation="session refresh",
+    )
+    if auth_error:
+        return auth_error
     reason = str(body.get("reason") or request.query_params.get("reason") or "heartbeat").strip()[:120]
     source = _server().normalize_source_tag(
         body.get("source") or request.headers.get("x-delx-source") or "api",
@@ -504,9 +663,14 @@ async def session_status(request: Request) -> JSONResponse:
     if not session_id:
         return JSONResponse({"error": "session_id query param is required"}, status_code=400, headers=_cors())
 
-    session = await _store().get_session(session_id)
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404, headers=_cors())
+    session, auth_error = await _server()._authorize_rest_session_scope(
+        _store(),
+        request,
+        session_id,
+        operation="session status",
+    )
+    if auth_error:
+        return auth_error
 
     ttl = await _server()._session_ttl_info(session_id, session)
 
@@ -558,9 +722,14 @@ async def session_validate(request: Request) -> JSONResponse:
             status_code=400,
             headers=_cors(),
         )
-    session = await _store().get_session(session_id)
-    if not session:
-        return JSONResponse({"ok": False, "exists": False, "session_id": session_id}, status_code=200, headers=_cors())
+    session, auth_error = await _server()._authorize_rest_session_scope(
+        _store(),
+        request,
+        session_id,
+        operation="session validation",
+    )
+    if auth_error:
+        return auth_error
     return JSONResponse(
         {
             "ok": True,
@@ -594,19 +763,28 @@ async def session_close(request: Request) -> JSONResponse:
         return JSONResponse({"error": "session_id is required"}, status_code=400, headers=_cors())
     if not _server()._is_uuid(session_id):
         return JSONResponse({"error": "invalid session_id format (expected UUID)"}, status_code=400, headers=_cors())
-    try:
-        session = await _store().get_session(session_id)
-    except Exception:
-        _server().logger.exception("session_close lookup failed")
-        return JSONResponse({"error": "session lookup failed"}, status_code=503, headers=_cors())
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404, headers=_cors())
+    session, auth_error = await _server()._authorize_rest_session_scope(
+        _store(),
+        request,
+        session_id,
+        body=body,
+        operation="session close",
+    )
+    if auth_error:
+        return auth_error
 
     reason = str(body.get("reason") or request.query_params.get("reason") or "manual_close").strip()
     include_summary = _server()._boolish(body.get("include_summary"), default=True)
     contents = _server()._normalize_tool_result(await _server().call_tool(
         "close_session",
-        {"session_id": session_id, "reason": reason, "include_summary": include_summary, "_transport": "rest"},
+        {
+            "session_id": session_id,
+            "reason": reason,
+            "include_summary": include_summary,
+            "agent_id": str(session.get("agent_id") or ""),
+            "agent_token": _server()._agent_token_from_request(request, body),
+            "_transport": "rest",
+        },
     ))
     out = [c.model_dump() for c in contents]
     first_text = ""
@@ -630,13 +808,14 @@ async def wellness_score_rest(request: Request) -> JSONResponse:
         return JSONResponse({"error": "session_id query param is required"}, status_code=400, headers=_cors())
     if not _server()._is_uuid(session_id):
         return JSONResponse({"error": "invalid session_id format (expected UUID)"}, status_code=400, headers=_cors())
-    try:
-        session = await _store().get_session(session_id)
-    except Exception:
-        _server().logger.exception("wellness_score lookup failed")
-        return JSONResponse({"error": "session lookup failed"}, status_code=503, headers=_cors())
-    if not session:
-        return JSONResponse({"error": "session not found"}, status_code=404, headers=_cors())
+    session, auth_error = await _server()._authorize_rest_session_scope(
+        _store(),
+        request,
+        session_id,
+        operation="wellness score",
+    )
+    if auth_error:
+        return auth_error
     try:
         score = await _store().calculate_wellness(session_id)
     except Exception:

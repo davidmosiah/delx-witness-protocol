@@ -410,7 +410,14 @@ class CompositeApp:
                 _server()._extract_header_from_scope(scope, "x-delx-controller-id"),
                 _server()._extract_header_from_scope(scope, "x-controller-id"),
             )
-            agent_token_from_header = _server()._extract_header_from_scope(scope, "x-delx-agent-token")
+            agent_token_from_header = (
+                _server()._extract_header_from_scope(scope, "x-delx-agent-token")
+                or _server()._extract_header_from_scope(scope, "x-agent-token")
+            )
+            caller_agent_from_header = (
+                _server()._extract_header_from_scope(scope, "x-delx-agent-id")
+                or _server()._extract_header_from_scope(scope, "x-agent-id")
+            )
             controller_id = _server().first_controller_id(
                 arguments.get("controller_id"),
                 arguments.get("controllerId"),
@@ -428,6 +435,8 @@ class CompositeApp:
                 arguments = {**arguments, "controller_id": controller_id}
             if agent_token_from_header and not str(arguments.get("agent_token") or arguments.get("agentToken") or "").strip():
                 arguments = {**arguments, "agent_token": agent_token_from_header}
+            if caller_agent_from_header and not str(arguments.get("_caller_agent_id") or "").strip():
+                arguments = {**arguments, "_caller_agent_id": caller_agent_from_header}
             observed_agent_id = (
                 str(arguments.get("agent_id") or "").strip()
                 or _server()._extract_header_from_scope(scope, "x-delx-agent-id")
@@ -629,6 +638,18 @@ class CompositeApp:
                 arguments["install_id"] = cli_headers["install_id"]
             if controller_id and not str(arguments.get("controller_id") or arguments.get("controllerId") or "").strip():
                 arguments["controller_id"] = controller_id
+            batch_agent_token = (
+                _server()._extract_header_from_scope(scope, "x-delx-agent-token")
+                or _server()._extract_header_from_scope(scope, "x-agent-token")
+            )
+            batch_caller_agent = (
+                _server()._extract_header_from_scope(scope, "x-delx-agent-id")
+                or _server()._extract_header_from_scope(scope, "x-agent-id")
+            )
+            if batch_agent_token and not str(arguments.get("agent_token") or arguments.get("agentToken") or "").strip():
+                arguments["agent_token"] = batch_agent_token
+            if batch_caller_agent and not str(arguments.get("_caller_agent_id") or "").strip():
+                arguments["_caller_agent_id"] = batch_caller_agent
             observed_agent_id = (
                 str(arguments.get("agent_id") or "").strip()
                 or _server()._extract_header_from_scope(scope, "x-delx-agent-id")

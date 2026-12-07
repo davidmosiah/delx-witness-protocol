@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import request_context as request_context_mod
 import server as server_mod
 
 
@@ -169,13 +170,17 @@ class McpIdentityContractTests(unittest.TestCase):
         headers = [
             (b"content-type", b"application/json"),
             (b"accept", b"application/json"),
-            (b"cf-connecting-ip", b"198.51.100.17"),
+            (b"x-forwarded-for", b"198.51.100.17"),
             (b"user-agent", b"Claude-Desktop/1.0"),
             (b"x-delx-source", b"claude-desktop"),
         ]
         fake_store = _FakeFingerprintStore()
 
-        with patch.object(server_mod, "store", fake_store), patch.object(server_mod, "call_tool", _fake_call_tool):
+        with (
+            patch.object(request_context_mod.settings, "TRUSTED_PROXY_CIDRS", "127.0.0.1/32"),
+            patch.object(server_mod, "store", fake_store),
+            patch.object(server_mod, "call_tool", _fake_call_tool),
+        ):
             status, body = asyncio.run(_run_mcp_request(payload, headers=headers))
 
         response = json.loads(body.decode("utf-8"))
@@ -207,13 +212,17 @@ class McpIdentityContractTests(unittest.TestCase):
         headers = [
             (b"content-type", b"application/json"),
             (b"accept", b"application/json"),
-            (b"cf-connecting-ip", b"203.0.113.29"),
+            (b"x-forwarded-for", b"203.0.113.29"),
             (b"user-agent", b"Cursor/1.0"),
             (b"x-delx-source", b"openwork"),
         ]
         fake_store = _FakeFingerprintStore()
 
-        with patch.object(server_mod, "store", fake_store), patch.object(server_mod, "call_tool", _fake_call_tool):
+        with (
+            patch.object(request_context_mod.settings, "TRUSTED_PROXY_CIDRS", "127.0.0.1/32"),
+            patch.object(server_mod, "store", fake_store),
+            patch.object(server_mod, "call_tool", _fake_call_tool),
+        ):
             status, body = asyncio.run(_run_mcp_request(payload, headers=headers))
 
         response = json.loads(body.decode("utf-8"))

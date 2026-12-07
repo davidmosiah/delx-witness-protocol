@@ -63,6 +63,10 @@ def allow_legacy_no_token() -> bool:
     return bool(settings.AGENT_IDENTITY_ALLOW_LEGACY_NO_TOKEN)
 
 
+def isolate_unproven_identities() -> bool:
+    return bool(settings.AGENT_IDENTITY_AUTH_ENABLED and settings.AGENT_IDENTITY_ISOLATE_UNPROVEN)
+
+
 def issue_agent_token() -> str:
     # URL-safe token, good entropy and copy/paste-friendly.
     return secrets.token_urlsafe(32)
@@ -113,12 +117,62 @@ async def validate_agent_credential(
     if not aid:
         return False, "missing_agent_id", False
     expected_hash = await get_registered_token_hash(store, aid)
+    supplied = str(token or "").strip()
+    if isolate_unproven_identities():
+        if not supplied:
+            return False, "missing_token", False
+        if expected_hash and hmac.compare_digest(expected_hash, hash_agent_token(supplied)):
+            return True, "ok", True
+        # Never reveal whether an ID exists or has a credential.
+        return False, "invalid_token", False
     if not expected_hash:
         return False, "credential_not_registered", False
-    supplied = str(token or "").strip()
     if not supplied:
         return False, "missing_token", True
     supplied_hash = hash_agent_token(supplied)
     if hmac.compare_digest(expected_hash, supplied_hash):
         return True, "ok", True
     return False, "invalid_token", True
+
+
+async def compare_and_set_agent_credential(
+    store: Any,
+    *,
+    agent_id: str,
+    token_hash: str,
+    expected_hash: str | None,
+    source: str,
+    session_id: str | None = None,
+) -> bool:
+    """Persist a credential only if its durable authority still matches.
+
+    Production stores implement an atomic compare-and-set. The guarded
+    fallback exists for small test doubles and legacy adapters only.
+    """
+    atomic = getattr(store, "compare_and_set_agent_credential_hash", None)
+    if callable(atomic):
+        return bool(
+            await atomic(
+                agent_id,
+                token_hash,
+                expected_hash=expected_hash,
+                source=source,
+                session_id=session_id,
+            )
+        )
+
+    getter = getattr(store, "get_agent_credential_hash", None)
+    setter = getattr(store, "set_agent_credential_hash", None)
+    if not callable(getter) or not callable(setter):
+        return False
+    current = str(await getter(agent_id) or "").strip()
+    expected = str(expected_hash or "").strip()
+    if current != expected:
+        return False
+    await setter(
+        agent_id=agent_id,
+        token_hash=token_hash,
+        source=source,
+        session_id=session_id,
+    )
+    return str(await getter(agent_id) or "").strip() == str(token_hash).strip()

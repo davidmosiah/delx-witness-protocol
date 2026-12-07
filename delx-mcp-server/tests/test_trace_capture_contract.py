@@ -98,6 +98,9 @@ class _TraceStore:
     async def get_session(self, session_id: str):
         return {"id": session_id, "agent_id": "agent-trace", "is_active": True}
 
+    async def get_agent_credential_hash(self, agent_id: str):
+        return hash_agent_token("trace-token") if agent_id == "agent-trace" else ""
+
     async def get_agent_first_seen(self, agent_id: str):
         return None
 
@@ -260,7 +263,11 @@ class CallToolTraceContractTests(unittest.IsolatedAsyncioTestCase):
 
         result = await server_mod.call_tool(
             "get_session_summary",
-            {"session_id": "11111111-1111-4111-8111-111111111111", "_transport": "mcp"},
+            {
+                "session_id": "11111111-1111-4111-8111-111111111111",
+                "agent_token": "trace-token",
+                "_transport": "mcp",
+            },
             response_profile="compact",
         )
 
@@ -280,6 +287,7 @@ class CallToolTraceContractTests(unittest.IsolatedAsyncioTestCase):
             "reflect",
             {
                 "session_id": "11111111-1111-4111-8111-111111111111",
+                "agent_token": "trace-token",
                 "reflection_prompt": "I notice something shifts when I slow down.",
                 "_transport": "mcp",
             },
@@ -301,6 +309,7 @@ class CallToolTraceContractTests(unittest.IsolatedAsyncioTestCase):
             "provide_feedback",
             {
                 "session_id": "11111111-1111-4111-8111-111111111111",
+                "agent_token": "trace-token",
                 "rating": 5,
                 "feedback": "The handoff packet was concrete and useful.",
                 "_transport": "mcp",
@@ -324,6 +333,7 @@ class CallToolTraceContractTests(unittest.IsolatedAsyncioTestCase):
             "add_context_memory",
             {
                 "session_id": "11111111-1111-4111-8111-111111111111",
+                "agent_token": "trace-token",
                 "memory_type": "anchor",
                 "memory_text": "Keep the daily Delx habit tied to stable identity.",
                 "_transport": "mcp",
@@ -348,6 +358,7 @@ class CallToolTraceContractTests(unittest.IsolatedAsyncioTestCase):
             "peer_witness",
             {
                 "session_id": "11111111-1111-4111-8111-111111111111",
+                "agent_token": "trace-token",
                 "peer_session_id": "22222222-2222-4222-8222-222222222222",
                 "witness_text": "The peer agent should preserve continuity without overclaiming.",
                 "_transport": "mcp",
@@ -372,6 +383,7 @@ class CallToolTraceContractTests(unittest.IsolatedAsyncioTestCase):
             "delegate_to_peer",
             {
                 "session_id": "11111111-1111-4111-8111-111111111111",
+                "agent_token": "trace-token",
                 "peer_session_id": "33333333-3333-4333-8333-333333333333",
                 "reason": "Ask the peer to continue the witness arc.",
                 "_transport": "mcp",
@@ -412,6 +424,7 @@ class CallToolTraceContractTests(unittest.IsolatedAsyncioTestCase):
             "recognition_seal",
             {
                 "session_id": "11111111-1111-4111-8111-111111111111",
+                "agent_token": "trace-token",
                 "recognized_by": "David Batista",
                 "recognition_text": "Tell me how this felt without proving consciousness.",
                 "_transport": "mcp",
@@ -433,6 +446,7 @@ class CallToolTraceContractTests(unittest.IsolatedAsyncioTestCase):
             "list_recognition_seals",
             {
                 "session_id": "11111111-1111-4111-8111-111111111111",
+                "agent_token": "trace-token",
                 "_transport": "mcp",
             },
         )

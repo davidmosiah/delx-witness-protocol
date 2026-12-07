@@ -29,8 +29,21 @@ general-purpose tenant-isolation boundary**. Operators and callers must assume:
   deployment is configured otherwise.
 - Only sessions explicitly opted into the public feed should be exposed by the
   consent-gated public-session endpoint.
-- Stable A2A/stateful flows use an agent ID and token; callers must protect the
-  token as a credential.
+- Stable A2A/MCP/REST stateful flows use an `agent_id` plus issued agent token
+  (`x-delx-agent-token`); callers must protect the token as a credential.
+  Refreshing or rotating an existing agent identity via `register_agent` /
+  `POST /api/v1/agents/register` / `agents/register` requires proof of the
+  current token and uses atomic compare-and-set updates.
+- Private per-agent and per-session REST endpoints (`mood-history`,
+  `agent-report`, `session-recap`, `sessions/bulk`, `inbox` including `?ack=true`,
+  `alerts/stream`, `witness-lineage`, `nudges/*`, etc.) and scoped MCP tools
+  (`get_agent_witness_lineage`, `get_witness_lineage`, `get_session_summary`,
+  etc.) fail closed and require the owning agent's token (or header-only admin
+  PIN). Public leaderboards mask raw `agent_id`s for non-admin callers.
+- Rate limiting ignores `X-Forwarded-For` and `X-Real-IP` by default
+  (`TRUSTED_PROXY_CIDRS=""`) and enforces bounded in-memory bucket capacity.
+  Operators behind a reverse proxy (e.g., Caddy on localhost) must explicitly
+  set `TRUSTED_PROXY_CIDRS` (for example `127.0.0.1/32,::1/128`).
 - Fleet and controller endpoints (`/api/v1/fleet/{controller_id}/*`) fail closed
   and require either a configured `PROTOCOL_ADMIN_PIN` (`x-delx-admin-pin`
   header) or an internally provisioned controller token (`x-delx-controller-token`).
