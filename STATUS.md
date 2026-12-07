@@ -3,7 +3,7 @@
 **Status:** public open-source release / seeking stewards
 **Hosted runtime:** `https://api.delx.ai` (may continue as a reference deployment)  
 **License:** Apache-2.0  
-**Current release:** `davidmosiah/delx-witness-protocol` at `3.3.2`; see `docs/OPEN_SOURCE_RELEASE_GATE.md`
+**Current release:** `davidmosiah/delx-witness-protocol` at `3.3.3`; see `docs/OPEN_SOURCE_RELEASE_GATE.md`
 
 ## Honest context
 
