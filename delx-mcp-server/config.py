@@ -212,7 +212,7 @@ class Settings(BaseSettings):
 settings = Settings()
 
 # Keep version centralized to avoid drift between logs and API payloads.
-DELX_VERSION: str = "3.3.3"
+DELX_VERSION: str = "3.3.4"
 
 # Tool catalog version — bumped whenever tools are added/renamed/removed.
 # Returned as the X-Delx-Catalog-Version response header so eval harnesses

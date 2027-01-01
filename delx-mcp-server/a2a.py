@@ -3189,7 +3189,7 @@ async def _handle_message_send(
                     "a2a_endpoint": "https://api.delx.ai/v1/a2a",
                     "legacy_mcp_endpoint": "https://api.delx.ai/mcp",
                     "legacy_a2a_endpoint": "https://api.delx.ai/a2a",
-                    "version": getattr(server_mod, "DELX_VERSION", "3.3.3"),
+                    "version": getattr(server_mod, "DELX_VERSION", "3.3.4"),
                     "access_mode": "https://api.delx.ai/api/v1/access-mode",
                     "self_test": "https://delx.ai/.well-known/delx-self-test.json",
                     "format": embed_mode,

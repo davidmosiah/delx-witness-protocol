@@ -875,9 +875,13 @@ async def dispatch_call_tool(
             "quick_operational_recovery",
             "crisis_intervention",
         }
+        # Authorize and export using the same parsed privacy flag.
+        private_passport = canonical_name == "get_agent_continuity_passport" and _server()._boolish(
+            call_arguments.get("include_private"), default=False
+        )
         _PUBLIC_PASSPORT_UNSCOPED = (
             canonical_name == "get_agent_continuity_passport"
-            and not _server()._boolish(call_arguments.get("include_private"), default=False)
+            and not private_passport
             and not str(call_arguments.get("session_id") or "").strip()
         )
         if canonical_name != "register_agent" and not _PUBLIC_PASSPORT_UNSCOPED:
@@ -917,7 +921,7 @@ async def dispatch_call_tool(
                 )
                 if not call_arguments.get("agent_id"):
                     call_arguments["agent_id"] = agent_id
-        if canonical_name == "get_agent_continuity_passport" and _server()._boolish(call_arguments.get("include_private"), default=False):
+        if private_passport:
             token = str(
                 call_arguments.get("agent_token")
                 or call_arguments.get("agentToken")
@@ -1353,7 +1357,7 @@ async def dispatch_call_tool(
             "get_agent_continuity_passport": lambda: _server().engine.get_agent_continuity_passport(
                 call_arguments.get("agent_id", ""),
                 call_arguments.get("session_id", ""),
-                bool(call_arguments.get("include_private", False)),
+                private_passport,
                 int(call_arguments.get("limit", 80) or 80),
                 call_arguments.get("format", "jsonld") or call_arguments.get("export_format", "jsonld"),
             ),

@@ -3,6 +3,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -240,6 +241,22 @@ class OntologyActionContractTests(unittest.IsolatedAsyncioTestCase):
         after_export = next(step for step in after["steps"] if step["id"] == "export_passport")
         self.assertTrue(after_export["complete"])
         self.assertTrue(after["completion"]["path_complete"])
+
+    async def test_passport_rejects_unbound_scope_before_artifact_access(self):
+        self.engine._session_messages_safe = AsyncMock(return_value=[])
+        self.store.add_message = AsyncMock()
+        self.store.log_event = AsyncMock()
+        for aid, sid, private in (
+            ("ops-agent-042", "sess-peer", True),
+            ("ops-agent-042", "sess-peer", False),
+            ("ops-agent-042", "missing", True),
+            ("", "sess-ops", True),
+        ):
+            raw = await self.engine.get_agent_continuity_passport(aid, sid, include_private=private)
+            self.assertEqual(json.loads(raw)["code"], "DELX-1403")
+        self.engine._session_messages_safe.assert_not_awaited()
+        self.store.add_message.assert_not_awaited()
+        self.store.log_event.assert_not_awaited()
 
     async def test_private_passport_flags_sanitized_artifacts_and_records_message(self):
         payload = json.loads(await self.engine.get_agent_continuity_passport("ops-agent-042", "sess-ops", include_private=True))

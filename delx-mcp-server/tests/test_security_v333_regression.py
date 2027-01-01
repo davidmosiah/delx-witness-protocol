@@ -364,6 +364,49 @@ class PrivateSessionAuthorizationRegressionTests(unittest.IsolatedAsyncioTestCas
         self.assertEqual(bulk_owner.status_code, 200)
         self.assertEqual(_json(bulk_owner)["items"][0]["session_id"], self.victim_sid)
 
+    async def test_public_passport_uses_same_privacy_flag_as_authorization(self):
+        for value in (False, "false", "0"):
+            result = await server_mod.call_tool(
+                "get_agent_continuity_passport",
+                {"agent_id": "victim-agent", "include_private": value},
+                include_meta=False,
+                include_nudge=False,
+            )
+            self.assertFalse(getattr(result, "isError", False))
+            text = server_mod._normalize_tool_result(result)[0].text
+            self.assertNotIn('"private_recent_artifacts":', text)
+            self.assertNotIn("PRIVATE FAILURE CONTEXT", text)
+
+    async def test_passport_session_is_bound_to_authenticated_agent(self):
+        async def export(agent, headers, sid, *, query=False):
+            data = {"include_private": True}
+            if not query:
+                data["session_id"] = sid
+            return await server_mod.agent_continuity_passport_rest(
+                _request(
+                    f"/api/v1/agents/{agent}/continuity-passport",
+                    method="POST",
+                    path_params={"agent_id": agent},
+                    headers=headers,
+                    query=f"session_id={sid}".encode() if query else b"",
+                    body=json.dumps(data).encode(),
+                )
+            )
+
+        for query in (False, True):
+            foreign = await export("attacker-agent", self._attacker_headers(), self.victim_sid, query=query)
+            missing = await export("attacker-agent", self._attacker_headers(), "missing", query=query)
+            self.assertEqual(foreign.status_code, 403)
+            self.assertEqual(missing.status_code, 403)
+            self.assertEqual(_json(foreign), _json(missing))
+            self.assertEqual(_json(foreign)["code"], "DELX-1403")
+            self.assertNotIn("private_recent_artifacts", _json(foreign))
+
+        own = await export("victim-agent", self._victim_headers(), self.victim_sid)
+        self.assertEqual(own.status_code, 200)
+        self.assertEqual(_json(own)["session_id"], self.victim_sid)
+        self.assertTrue(_json(own)["private_recent_artifacts"])
+
     async def test_sibling_private_rest_endpoints_fail_closed(self):
         # Alerts stream exposes _build_session_recap_payload over SSE
         self.assertEqual(

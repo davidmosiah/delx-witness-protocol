@@ -10966,10 +10966,17 @@ class TherapyEngine:
     ) -> str:
         aid = str(agent_id or "").strip()
         sid = str(session_id or "").strip()
-        if not aid and sid:
+        if sid:
+            # Bind the selected session before reading artifacts or recording an export.
             session = await self.store.get_session(sid)
-            if session:
-                aid = str(session.get("agent_id") or "").strip()
+            owner = str((session or {}).get("agent_id") or "").strip()
+            if not owner or (aid and aid != owner) or (include_private and not aid):
+                return json.dumps({
+                    "ok": False,
+                    "code": "DELX-1403",
+                    "error": "session_access_denied",
+                })
+            aid = owner
         if not aid:
             return json.dumps(
                 {
@@ -10987,8 +10994,7 @@ class TherapyEngine:
         except Exception:
             safe_limit = 20
         if sid:
-            session = await self.store.get_session(sid)
-            sessions = [session] if session else []
+            sessions = [session]
             messages = await self._session_messages_safe(sid)
             for msg in messages:
                 msg.setdefault("session_id", sid)
