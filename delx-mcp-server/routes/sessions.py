@@ -363,6 +363,8 @@ async def agent_continuity_passport_rest(request: Request) -> JSONResponse:
         payload = json.loads(raw)
     except Exception:
         payload = {"ok": False, "error": raw}
+    if payload.get("code") == "DELX-1403":
+        return JSONResponse(payload, status_code=403, headers=_cors())
     status_code = 200 if payload.get("ok", True) else 400
     return JSONResponse(payload, status_code=status_code, headers=_cors())
 
